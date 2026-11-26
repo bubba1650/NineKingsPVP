@@ -1,0 +1,45 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+	<PropertyGroup>
+		<!-- BepInEx 6 IL2CPP requires .NET 6.0 -->
+		<TargetFramework>net6.0</TargetFramework>
+		<AssemblyName>NineKingsPvP</AssemblyName>
+		<AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+		<LangVersion>latest</LangVersion>
+
+		<!-- Solo Test Suite (F10) is included in Debug builds only; Release builds always strip it cleanly for friends -->
+		<DefineConstants Condition="'$(Configuration)' == 'Debug'">$(DefineConstants);ENABLE_SOLO_TEST_SUITE</DefineConstants>
+
+		<!-- Default Thunderstore Mod Manager path; override via -p:GameDir="C:\path\to\9Kings" if installed elsewhere -->
+		<GameDir Condition="'$(GameDir)' == ''">$(APPDATA)\Thunderstore Mod Manager\DataFolder\9Kings\profiles\Default</GameDir>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<!-- Core BepInEx 6 IL2CPP & Harmony libraries -->
+		<Reference Include="$(GameDir)\BepInEx\core\BepInEx.Core.dll" />
+		<Reference Include="$(GameDir)\BepInEx\core\BepInEx.Unity.IL2CPP.dll" />
+		<Reference Include="$(GameDir)\BepInEx\core\0Harmony.dll" />
+		<Reference Include="$(GameDir)\BepInEx\core\Il2CppInterop.Runtime.dll" />
+
+		<!-- Unity & Game Interop files generated on first launch -->
+		<Reference Include="$(GameDir)\BepInEx\interop\Il2Cppmscorlib.dll" />
+		<Reference Include="$(GameDir)\BepInEx\interop\UnityEngine.CoreModule.dll" />
+		<Reference Include="$(GameDir)\BepInEx\interop\UnityEngine.AudioModule.dll" />
+		<Reference Include="$(GameDir)\BepInEx\interop\UnityEngine.IMGUIModule.dll" />
+		<Reference Include="$(GameDir)\BepInEx\interop\UnityEngine.TextRenderingModule.dll" />
+		<Reference Include="$(GameDir)\BepInEx\interop\UnityEngine.UI.dll" />
+		<Reference Include="$(GameDir)\BepInEx\interop\Unity.TextMeshPro.dll" />
+		<Reference Include="$(GameDir)\BepInEx\interop\UnityEngine.UnityWebRequestModule.dll" />
+		<Reference Include="$(GameDir)\BepInEx\interop\Unity.InputSystem.dll" />
+		<Reference Include="$(GameDir)\BepInEx\interop\Newtonsoft.Json.dll" />
+		<Reference Include="$(GameDir)\BepInEx\interop\Assembly-CSharp.dll" />
+		<Reference Include="$(GameDir)\BepInEx\interop\com.rlabrecque.steamworks.net.dll" />
+	</ItemGroup>
+
+	<!-- Automatically copies your compiled mod into the game's plugins folder after every build -->
+	<Target Name="CopyToPlugins" AfterTargets="Build">
+		<MakeDir Directories="$(GameDir)\BepInEx\plugins\NineKingsPvP" />
+		<Copy SourceFiles="$(TargetPath)" DestinationFolder="$(GameDir)\BepInEx\plugins\NineKingsPvP" />
+	</Target>
+
+</Project>

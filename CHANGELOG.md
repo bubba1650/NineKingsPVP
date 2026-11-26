@@ -1,0 +1,15 @@
+# Changelog
+
+All notable changes to **Nine Kings 1v1 PvP** (`NineKingsPvP`) are documented here.
+
+## [0.1.0] - Initial 2-Player Playtest Build
+### Added
+- **Steam P2P 1v1 Lobby & Networking:** Host/Join/Invite Friend via Steamworks (`F9` panel), Lobby ID clipboard copy/join, Friend lobby scanner, GZip-compressed chunked reliable P2P packet framing (`48 KB` chunks), ping/handshake, and disconnect handling.
+- **Build & Clash (Every 3 Years) + Every-Year Duel Modes:** Live turn-by-turn PvP via 9 Kings' native `Gameplay.GameSnapshot` and `Wave.SpawnWave()` board rebuilds.
+- **Synced Match Rules (`MatchConfig`):** Host-authoritative rules (read-only on Guest) for Game Mode, Independent vs. Shared Seed (with Reroll), Synced PvE Difficulty (`Peasant`–`King`, default `Knight`), and Double-Win Tie-Breaker (`Draw (0 HP)` vs. `Faster Wins`).
+- **5 Synced PvP Hearts & Deterministic Round Arbiter:** Wave-keyed sync and arbiter with non-blocking Clash result toasts, full Match Over & Rematch modal (with Clash history + Keep Lobby Rematch), forfeit detection, and Year 33+ Overtime Clashes (`DisableWin33 = true`).
+- **Balanced PvE Defeat Penalty:** Losing a PvE battle between Clashes trims that wave's card reward shop to 1 random card and disables rerolls (no empty-hand death spiral; Treasure Chests and Clash shops unaffected).
+- **Symmetric Clash Castle Auto-Aim & Stalemate Protection:** Forced symmetric Auto-Attack during Clashes, 1.5s opening-shot hold, Smart Cluster + Lead targeting for AoE Castles (`Castle`, `Ent`, `Stronghold`, `Bastion`), and extended Clash stalemate guard (`120s` with troops / `45s` castle-only).
+- **Always-On Official Server Isolation Shield:** 5-layer unconditional protection blocking `Multiplayer.TryGetAuthToken`, `UnityWebRequest.SendWebRequest` to official backend routes, `SubmitMultiplayerRun`, `SaveMissionSettings`, and modded Steam achievements.
+- **Release/Debug Build Split:** `Testing/` Solo Test Suite (`F10`) compiles in `Debug` builds only and is automatically stripped from `Release` builds.
+

@@ -1,0 +1,28 @@
+## Visual Studio / IDE
+.vs/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+.vscode/
+.idea/
+
+## .NET Build Artifacts
+bin/
+obj/
+**/bin/
+**/obj/
+*.nupkg
+*.snupkg
+*.pdb
+
+## Mod Release Exports & Logs
+releases/
+*.zip
+*.log
+
+## OS Junk
+Thumbs.db
+Desktop.ini
+.DS_Store
+
