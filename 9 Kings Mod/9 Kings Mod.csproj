@@ -6,6 +6,9 @@
 		<AssemblyName>NineKingsPvP</AssemblyName>
 		<AllowUnsafeBlocks>true</AllowUnsafeBlocks>
 		<LangVersion>latest</LangVersion>
+		<Deterministic>true</Deterministic>
+		<DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>
+		<PathMap>$(MSBuildProjectDirectory)=/NineKingsPvP</PathMap>
 
 		<!-- solo-test branch: F10 Solo Bot Test Suite is always enabled in both Debug and Release builds -->
 		<DefineConstants>$(DefineConstants);ENABLE_SOLO_TEST_SUITE</DefineConstants>
