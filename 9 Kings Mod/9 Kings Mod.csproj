@@ -7,8 +7,8 @@
 		<AllowUnsafeBlocks>true</AllowUnsafeBlocks>
 		<LangVersion>latest</LangVersion>
 
-		<!-- Solo Test Suite (F10) is included in Debug builds only; Release builds always strip it cleanly for friends -->
-		<DefineConstants Condition="'$(Configuration)' == 'Debug'">$(DefineConstants);ENABLE_SOLO_TEST_SUITE</DefineConstants>
+		<!-- solo-test branch: F10 Solo Bot Test Suite is always enabled in both Debug and Release builds -->
+		<DefineConstants>$(DefineConstants);ENABLE_SOLO_TEST_SUITE</DefineConstants>
 
 		<!-- Default Thunderstore Mod Manager path; override via -p:GameDir="C:\path\to\9Kings" if installed elsewhere -->
 		<GameDir Condition="'$(GameDir)' == ''">$(APPDATA)\Thunderstore Mod Manager\DataFolder\9Kings\profiles\Default</GameDir>

@@ -16,13 +16,13 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
     }
 }
 
-Write-Host "Building NineKingsPvP v$Version (Release, Solo Test Suite stripped)..." -ForegroundColor Cyan
+Write-Host "Building NineKingsPvP-SoloTest v$Version (Release with F10 Solo Bot Test Suite enabled)..." -ForegroundColor Cyan
 dotnet build $Csproj -c Release
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $DllPath = Join-Path $RepoRoot "9 Kings Mod\bin\Release\net6.0\NineKingsPvP.dll"
-$OutDir = Join-Path $RepoRoot "releases\NineKingsPvP-v$Version"
-$ZipPath = Join-Path $RepoRoot "releases\NineKingsPvP-v$Version.zip"
+$OutDir = Join-Path $RepoRoot "releases\NineKingsPvP-SoloTest-v$Version"
+$ZipPath = Join-Path $RepoRoot "releases\NineKingsPvP-SoloTest-v$Version.zip"
 
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 Copy-Item $DllPath (Join-Path $OutDir "NineKingsPvP.dll") -Force
