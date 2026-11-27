@@ -4,8 +4,10 @@ using Core;
 using Core.Entities;
 using Core.Kingdoms;
 using Gameplay;
+using GameplayInterface;
 using Il2CppInterop.Runtime.InteropTypes.Arrays;
 using MultiplayerSystems;
+using StalemateSystem;
 using _9_Kings_Mod.Networking;
 
 namespace _9_Kings_Mod.Gameplay
@@ -62,10 +64,15 @@ namespace _9_Kings_Mod.Gameplay
     }
 
     /// <summary>
-    /// Orchestrates a 1v1 Live Turn-by-Turn PvP match over PvPTransportHost.Active.
-    /// Default mode is Build & Clash (Shared-Seed PvE build years + Live PvP Clash every 3rd year,
-    /// 5 synced Hearts, Auto-Attack forced ON during Clashes, deterministic Round Arbiter),
-    /// with slottable PvPMatchRules for future selectable modes (e.g. EveryYearDuel).
+    /// Core 1v1 PvP match coordinator over PvPTransportHost.Active.
+    /// Owns match state, Host-authoritative rules sync, wave-keyed packet routing, pre-match
+    /// buffering, Round Arbiter, and Match Over / Rematch lifecycle, delegating specialized
+    /// gameplay mechanics to focused subsystems:
+    /// - ClashBoardManager (board rebuild, despawn, visibility, leftover PvE cleanup)
+    /// - ClashCastleAutoAim (1.5s hold, Smart Cluster+Lead targeting, CastleBase.Instance guard)
+    /// - ClashCombatGuards (duplicate StartCombat guard, stalemate gate, diagnostics)
+    /// - PvEShopPenaltyController (1-card / no-reroll shop penalty on PvE defeat)
+    /// - ClashControlOverrides (symmetric Auto-Attack & Clash Auto-1x Speed)
     /// </summary>
     public sealed class PvPMatchController
     {
@@ -73,10 +80,28 @@ namespace _9_Kings_Mod.Gameplay
 
         public const int SyntheticOpponentPlayerId = 9001;
 
+        private static readonly string[] FallbackDifficultyNames =
+        {
+            "Peasant", "Squire", "Knight", "Lord", "Baron", "Count", "Duke", "Prince", "King"
+        };
+
+        // Focused gameplay subsystems
+        private readonly ClashCastleAutoAim _castleAutoAim = new();
+        private readonly ClashCombatGuards _combatGuards = new();
+        private readonly PvEShopPenaltyController _shopPenalty = new();
+        private readonly ClashControlOverrides _controlOverrides = new();
+        private readonly ClashBoardManager _boardManager;
+
         public PvPMatchRules Rules { get; } = new PvPMatchRules();
         public bool IsPvPModeArmed { get; private set; }
+
         /// <summary>Local QoL preference: drop speed to 1x when a PvP Clash launches and restore saved PvE speed afterward.</summary>
-        public bool AutoSlowClashTo1x { get; set; } = true;
+        public bool AutoSlowClashTo1x
+        {
+            get => _controlOverrides.AutoSlowClashTo1x;
+            set => _controlOverrides.AutoSlowClashTo1x = value;
+        }
+
         public bool IsMatchActive { get; private set; }
         public PvPTurnPhase TurnPhase { get; private set; } = PvPTurnPhase.Idle;
         public PvPMatchOutcome MatchOutcome { get; private set; } = PvPMatchOutcome.None;
@@ -101,7 +126,7 @@ namespace _9_Kings_Mod.Gameplay
         public string LatestOpponentSnapshotSummary { get; private set; } = string.Empty;
         public string StatusBanner { get; private set; } = string.Empty;
 
-        // Prominent non-blocking Clash Result Toast (eliminates any confusion on Win/Loss/Draw)
+        // Prominent non-blocking Clash Result Toast
         public string ClashToastTitle { get; private set; } = string.Empty;
         public string ClashToastSubtitle { get; private set; } = string.Empty;
         /// <summary>1 = Win (green), -1 = Loss (red), 2 = Draw/Neutral (gold), 0 = Waiting (blue/amber)</summary>
@@ -118,8 +143,7 @@ namespace _9_Kings_Mod.Gameplay
 
         /// <summary>
         /// True whenever a modded 1v1 PvP match is active, our synthetic session is still loaded,
-        /// or we are within the 15-second post-match safety cooldown (catches trailing end-of-run coroutines).
-        /// Used by all 5 layers of the official-server isolation shield.
+        /// or we are within the 15-second post-match safety cooldown.
         /// </summary>
         public bool ShouldBlockOfficialServers
         {
@@ -154,63 +178,30 @@ namespace _9_Kings_Mod.Gameplay
         private MultiplayerGameSnapshots _syntheticOpponentSnapshots;
         private GameSnapshot _activeClashSnapshot;
 
-        // Wave-keyed sync & arbiter state so faster opponents and long late-game battles
-        // (e.g. 60s+ Year 25 Clashes) never drop packets or collide across waves.
+        // Wave-keyed sync & arbiter state (supports mismatched build speeds and long battles)
         private readonly Dictionary<int, GameSnapshot> _opponentSnapshotsByWave = new();
         private readonly HashSet<int> _opponentReadyWaves = new();
         private readonly Dictionary<int, PvPBattleReport> _localClashReportsByWave = new();
         private readonly Dictionary<int, PvPBattleReport> _opponentClashReportsByWave = new();
         private readonly HashSet<int> _resolvedClashWaves = new();
 
-        // Pre-match buffer for 2-player launch timing skew (e.g. Player A launches & reaches Year 3
-        // while Player B is still picking a King or looking at the previous Match Over modal).
+        // Pre-match buffer for 2-player launch / Rematch timing skew
         private string _pendingPreMatchOpponentKing;
         private readonly HashSet<int> _pendingPreMatchReadyWaves = new();
         private readonly List<string> _pendingPreMatchSnapshotJsons = new();
 
         private bool _resumeViaStartBattleButton;
-        private bool _pendingPrepareClashOnNextUpdate;
-        private bool _waitingForOldBoardDespawn;
-        private int _oldBoardDespawnClearFrames;
-        private bool _waitingForClashBoardReady;
-        private DateTime _clashBoardPrepStartedUtc = DateTime.MinValue;
-        private DateTime _clashBoardMinWaitUtc = DateTime.MinValue;
-        private DateTime _clashBoardTimeoutUtc = DateTime.MinValue;
-        private int _expectedClashPlots;
-        private int _expectedTotalTroopQuantity;
-        private int _lastPolledEnemyEntities = -1;
-        private int _stableReadyFrames;
-        private bool _pendingClearMultiplayerBoard;
-        private bool _pendingDespawnLeftoverPvEEnemies;
-        private bool _restrictShopToSingleCardThisWave;
-        private bool _activeRestrictedShop;
-        private bool _hidShopRerollButton;
-        private string _savedShopTitleText;
         private bool _hasEnteredGameplayScene;
-        private bool _savedPrevAutoAttack;
-        private bool _restorableAutoAttack;
-        private bool _hasSavedPreClashSpeed;
-        private bool _appliedClash1xThisWave;
-        private Core.GameplayUI_ChangeSpeedView.Speed _savedPreClashSpeed;
-        private Core.GameplayUI_ChangeSpeedView.Speed _savedPreferredSpeed;
-        private int _startCombatLogCountThisWave;
-        private bool _startCombatFiredThisWave;
-        private bool _lastStartCombatAllowed;
-        private int _blockedDuplicateStartCombatCount;
-        private bool _loggedStalemateGateThisWave;
-        private int _castleAttackLogCountThisWave;
-        private Core.Entities.CastleBase _cachedLocalPlayerCastle;
-        private Il2CppSystem.Func<UnityEngine.Vector3> _savedPlayerBaseAutoAttackPos;
-        private Il2CppSystem.Func<UnityEngine.Vector3> _wrappedPlayerBaseAutoAttackPos;
-        private Il2CppSystem.Func<UnityEngine.Vector3> _wrappedEnemyBaseAutoAttackPos;
-        private bool _pendingMidClashInspection;
-        private DateTime _midClashInspectionDueUtc = DateTime.MinValue;
+        private PvPBattleReport? _capturedClashReportForEndWave;
+        private bool _capturedPvELossForEndWave;
+
         private readonly HashSet<string> _loggedExceptionTraces = new();
         private UnityEngine.Application.LogCallback _unityExceptionCallback;
         private bool _initialized;
 
         private PvPMatchController()
         {
+            _boardManager = new ClashBoardManager(_castleAutoAim, _controlOverrides, _combatGuards);
             Rules.SharedSeed = new System.Random().Next(100000, 999999999);
         }
 
@@ -238,8 +229,9 @@ namespace _9_Kings_Mod.Gameplay
 
         private void OnUnityLogReceived(string condition, string stackTrace, UnityEngine.LogType type)
         {
-            if (type != UnityEngine.LogType.Exception || !IsMatchActive) return;
-            if (_loggedExceptionTraces.Count >= 5) return;
+            if (type != UnityEngine.LogType.Exception && type != UnityEngine.LogType.Error)
+                return;
+            if (!IsMatchActive) return;
 
             string key = $"{condition}|{stackTrace}";
             if (_loggedExceptionTraces.Add(key))
@@ -257,7 +249,7 @@ namespace _9_Kings_Mod.Gameplay
                 if (Wave.Instance != null)
                 {
                     _hasEnteredGameplayScene = true;
-                    EnsureLocalPlayerCastleInstanceIntact("Update");
+                    _castleAutoAim.EnsureLocalPlayerCastleInstanceIntact("Update");
                 }
                 else if (_hasEnteredGameplayScene && Wave.Data == null)
                 {
@@ -266,30 +258,19 @@ namespace _9_Kings_Mod.Gameplay
                 }
             }
 
-            if (_pendingPrepareClashOnNextUpdate)
-            {
-                _pendingPrepareClashOnNextUpdate = false;
-                PrepareClashBoardForLaunch();
-            }
+            _boardManager.Update(
+                IsMatchActive,
+                CurrentWaveNumber,
+                Rules.ForceAutoAttackOnClash,
+                _syntheticOpponentSnapshots,
+                ResolveActiveClashSnapshot,
+                LaunchClashCombatNow,
+                UpdateStatusBanner);
 
-            if (_waitingForOldBoardDespawn)
-            {
-                PollOldBoardDespawnBeforeRebuild();
-            }
-
-            if (_waitingForClashBoardReady)
-            {
-                PollClashBoardReadiness();
-            }
-
-            if (_pendingMidClashInspection && DateTime.UtcNow >= _midClashInspectionDueUtc)
-            {
-                _pendingMidClashInspection = false;
-                LogMidClashEntityDiagnostics();
-            }
+            _combatGuards.Update(IsMatchActive, TurnPhase, CurrentWaveNumber);
         }
 
-        // ---- Pre-Match Setup (Shared Seed, Mode, Arming — Host Authoritative) ----
+        // ---- Pre-Match Setup (Host Authoritative) ----
 
         private bool CanModifyMatchRules()
         {
@@ -357,11 +338,6 @@ namespace _9_Kings_Mod.Gameplay
                 SendMatchConfig();
         }
 
-        private static readonly string[] FallbackDifficultyNames =
-        {
-            "Peasant", "Squire", "Knight", "Lord", "Baron", "Count", "Duke", "Prince", "King"
-        };
-
         public void CyclePvEDifficulty()
         {
             if (!CanModifyMatchRules()) return;
@@ -371,7 +347,6 @@ namespace _9_Kings_Mod.Gameplay
                 var levels = Difficulty.DifficultySO.Instance?.Levels;
                 if (levels != null && levels.Length > 0)
                 {
-                    // Allow cycling from Peasant (0) through King (stop before King II..IX endless tiers)
                     maxIndex = Math.Min(levels.Length - 1, 8);
                     for (int i = 0; i < levels.Length; i++)
                     {
@@ -475,41 +450,21 @@ namespace _9_Kings_Mod.Gameplay
             _opponentClashReportsByWave.Clear();
             _resolvedClashWaves.Clear();
             _capturedClashReportForEndWave = null;
+            _capturedPvELossForEndWave = false;
             LatestOpponentSnapshotSummary = string.Empty;
             ClashToastTitle = string.Empty;
             ClashToastSubtitle = string.Empty;
             ClashToastTone = 0;
             _clashToastExpiresUtc = DateTime.MinValue;
-            _pendingPrepareClashOnNextUpdate = false;
-            _waitingForOldBoardDespawn = false;
-            _oldBoardDespawnClearFrames = 0;
-            _waitingForClashBoardReady = false;
-            _lastPolledEnemyEntities = -1;
-            _stableReadyFrames = 0;
-            _pendingClearMultiplayerBoard = false;
-            _pendingDespawnLeftoverPvEEnemies = false;
-            _restrictShopToSingleCardThisWave = false;
-            _activeRestrictedShop = false;
-            _hidShopRerollButton = false;
-            _savedShopTitleText = null;
-            _capturedPvELossForEndWave = false;
             _hasEnteredGameplayScene = false;
-            _restorableAutoAttack = false;
-            _hasSavedPreClashSpeed = false;
-            _appliedClash1xThisWave = false;
-            _startCombatLogCountThisWave = 0;
-            _startCombatFiredThisWave = false;
-            _lastStartCombatAllowed = false;
-            _blockedDuplicateStartCombatCount = 0;
-            _loggedStalemateGateThisWave = false;
-            _castleAttackLogCountThisWave = 0;
-            _cachedLocalPlayerCastle = null;
-            _savedPlayerBaseAutoAttackPos = null;
-            _wrappedPlayerBaseAutoAttackPos = null;
-            _wrappedEnemyBaseAutoAttackPos = null;
-            _pendingMidClashInspection = false;
             _loggedExceptionTraces.Clear();
             SuppressPvELifeChange = false;
+
+            _boardManager.Reset();
+            _shopPenalty.Reset();
+            _controlOverrides.ResetState();
+            _combatGuards.ResetAll();
+            _castleAutoAim.Reset();
 
             int resolvedKingId = ResolveKingIdForName(localPlayerKingName);
             string opponentDisplayName = !string.IsNullOrEmpty(_boundTransport?.OpponentName)
@@ -554,8 +509,7 @@ namespace _9_Kings_Mod.Gameplay
                     _savedStalemateStartMultiplayer = Wave.Options.StalemateStartMultiplayer;
                     _hasSavedStalemateStart = true;
                 }
-                // Keep stalemate strictly for genuinely extended deadlocks (5 min game time = matches SP),
-                // combined with our StalemateManager.OnEnableStalemate gate so it never fires in seconds.
+
                 const float MinClashStalemateSeconds = 300f;
                 Plugin.Log?.LogInfo(
                     $"[PvPMatch] Stalemate timers: SP={Wave.Options.StalemateStart:0.0}s, " +
@@ -598,7 +552,7 @@ namespace _9_Kings_Mod.Gameplay
             if (Wave.Data != null)
             {
                 Wave.Data.InvalidateMultiplayerRun = true;
-                Wave.Data.DisableWin33 = true; // Keep 1v1 PvP running into Year 33+ Overtime Clashes until 0 Hearts!
+                Wave.Data.DisableWin33 = true;
                 Wave.Data.PlayerMaxLives = Rules.StartingHearts;
                 Plugin.Log?.LogInfo(
                     $"[PvPMatch] StartNewGame complete: IsMultiplayer={Wave.Data.IsMultiplayer}, " +
@@ -606,27 +560,20 @@ namespace _9_Kings_Mod.Gameplay
             }
         }
 
-        /// <summary>
-        /// Called from Wave.Start() Postfix once the Gameplay scene objects (MultiplayerEnemyBase,
-        /// KingdomAreaManager, PlayerLife) have finished spawning.
-        /// Configures Wave 1 as either PvE Build or PvP Clash based on Rules.
-        /// </summary>
         public void OnGameplaySceneStarted()
         {
             if (!IsMatchActive) return;
 
-            CacheLocalPlayerCastleIfValid();
+            _castleAutoAim.CacheLocalPlayerCastleIfValid();
             if (Wave.Data != null)
                 Wave.Data.DisableWin33 = true;
             SyncLocalPlayerLifeUI();
 
             bool wave1IsClash = Rules.IsClashWave(1);
-            ConfigureWaveMode(isClash: wave1IsClash);
+            _boardManager.ConfigureWaveMode(wave1IsClash, Rules.ForceAutoAttackOnClash, _syntheticOpponentSnapshots);
             TurnPhase = PvPTurnPhase.PvEBuilding;
             CurrentWaveNumber = 1;
 
-            // Because Wave.StartNewGame launched with isMultiplayer=true so MultiplayerEnemyBase exists,
-            // Wave.Start() skipped spawning Year 1 PvE troops. Spawn Year 1's PvE enemies now if Year 1 is PvE!
             if (!wave1IsClash)
             {
                 try
@@ -643,7 +590,6 @@ namespace _9_Kings_Mod.Gameplay
                 }
             }
 
-            // Replay any opponent snapshots that arrived while we were still on King Selection
             if (_pendingPreMatchSnapshotJsons.Count > 0)
             {
                 var queued = new List<string>(_pendingPreMatchSnapshotJsons);
@@ -662,21 +608,12 @@ namespace _9_Kings_Mod.Gameplay
                 $"NextClash=Year {Rules.GetNextClashWave(1)}.");
         }
 
-        /// <summary>
-        /// Called from Prefix of Core.Wave.BeginNextWaveFromPlacedCard / GameplayUI_PlacingView.StartBattle.
-        /// - On PvE Build Years: lets 9 Kings launch the shared-seed AI wave immediately with ZERO pause!
-        /// - On PvP Clash Years: pauses, captures/swaps GameSnapshots, waits for both players Ready,
-        ///   enables MultiplayerEnemyBase + Auto-Attack, injects opponent snapshot, and launches Clash!
-        /// </summary>
         public bool TryHandleBuildToBattleTransition(bool fromStartBattleButton)
         {
             if (!IsMatchActive) return false;
 
             if (TurnPhase == PvPTurnPhase.MatchOver)
-            {
-                // Hold the game when match is already decided
                 return true;
-            }
 
             if (BypassTurnGateOnce)
             {
@@ -687,9 +624,7 @@ namespace _9_Kings_Mod.Gameplay
             }
 
             if (TurnPhase == PvPTurnPhase.ClashWaitingForOpponent)
-            {
                 return true;
-            }
 
             if (TurnPhase == PvPTurnPhase.ClashReadyToStart)
             {
@@ -702,10 +637,10 @@ namespace _9_Kings_Mod.Gameplay
             int upcomingWave = currentWave + 1;
             CurrentWaveNumber = upcomingWave;
 
-            // ---- PvE BUILD YEAR: Zero waiting, normal shared-seed AI wave + full 3-king loot! ----
+            // ---- PvE BUILD YEAR ----
             if (!Rules.IsClashWave(upcomingWave))
             {
-                ConfigureWaveMode(isClash: false);
+                _boardManager.ConfigureWaveMode(false, Rules.ForceAutoAttackOnClash, _syntheticOpponentSnapshots);
                 SuppressPvELifeChange = true;
                 TurnPhase = PvPTurnPhase.PvEInBattle;
                 UpdateStatusBanner();
@@ -713,27 +648,22 @@ namespace _9_Kings_Mod.Gameplay
                 return false;
             }
 
-            // ---- PVP CLASH YEAR: Pause, capture & swap snapshots, wait for Opponent Ready! ----
+            // ---- PVP CLASH YEAR ----
             _resumeViaStartBattleButton = fromStartBattleButton;
             LocalReady = true;
             _capturedClashReportForEndWave = null;
             TurnPhase = PvPTurnPhase.ClashWaitingForOpponent;
 
-            // Immediately hide hand cards & disable card interaction while waiting for opponent sync
-            // so played/remaining cards don't linger awkwardly on screen during the Ready wait.
             try
             {
-                var hand = GameplayInterface.GameplayUI.HandCards;
+                var hand = GameplayUI.HandCards;
                 if (hand != null)
                 {
                     hand.EnableRaycast(false);
                     hand.Hide();
                 }
             }
-            catch
-            {
-                // Non-fatal UI polish
-            }
+            catch { }
 
             Plugin.Log?.LogInfo($"[PvPMatch] === YEAR {upcomingWave} PVP CLASH === Pausing to swap snapshots & sync Ready...");
             UpdateStatusBanner();
@@ -766,32 +696,16 @@ namespace _9_Kings_Mod.Gameplay
             if (!IsMatchActive || TurnPhase != PvPTurnPhase.ClashWaitingForOpponent) return;
             Plugin.Log?.LogWarning($"[PvPMatch] Force-starting Year {CurrentWaveNumber} Clash (bypassing wait).");
             TurnPhase = PvPTurnPhase.ClashReadyToStart;
-            _pendingPrepareClashOnNextUpdate = true;
+            _boardManager.ScheduleClashBoardPreparation();
         }
 
-        private PvPBattleReport? _capturedClashReportForEndWave;
-
-        private bool _capturedPvELossForEndWave;
-
-        /// <summary>
-        /// Called in Prefix of Core.Wave.EndWave(bool) BEFORE 9 Kings evaluates its end-of-wave
-        /// branches.
-        /// 1. For a PvP Clash, snapshots battle stats and flips IsMultiplayer = false so EndWave()
-        ///    runs its clean normal wave-advance + Shop/Build flow instead of the 8-player Gauntlet branch.
-        /// 2. For a PvE Build wave, records whether the player lost so we can forfeit their loot card pick.
-        /// 3. If PlayerLife is at 1 Heart, temporarily bumps PlayerLife to 2 right before EndWave() runs
-        ///    so 9 Kings executes its full Wave.Entities cleanup (preventing the 1-Heart Entities leak
-        ///    across late-game Overtime years!); SyncLocalPlayerLifeUI() restores the true Heart count
-        ///    immediately in OnWaveCompleted().
-        /// </summary>
         public void OnBeforeEndWave()
         {
             if (!IsMatchActive) return;
 
             _capturedPvELossForEndWave = false;
 
-            // Keep PlayerLife >= 2 during EndWave() so 9 Kings never takes its aborted GameOver-cleanup
-            // branch (which skipped clearing Wave.Entities on lost 1-Heart PvE waves).
+            // Keep PlayerLife >= 2 during EndWave() so 9 Kings always runs full Wave.Entities cleanup
             try
             {
                 if (PlayerLife.Instance != null && PlayerLife.Instance.HealthPoints <= 1)
@@ -821,7 +735,7 @@ namespace _9_Kings_Mod.Gameplay
                 _capturedPvELossForEndWave = pveLost;
                 if (pveLost)
                 {
-                    _restrictShopToSingleCardThisWave = true;
+                    _shopPenalty.ArmSingleCardRestriction();
                     Plugin.Log?.LogInfo(
                         $"[PvPMatch] PvE Build Year {CurrentWaveNumber} LOST -> locking next card shop to 1 random card (no rerolls)!");
                 }
@@ -839,30 +753,23 @@ namespace _9_Kings_Mod.Gameplay
 
             SuppressPvELifeChange = false;
 
-            // Ensure hand card interaction is restored for the upcoming build phase
             try
             {
-                GameplayInterface.GameplayUI.HandCards?.EnableRaycast(true);
+                GameplayUI.HandCards?.EnableRaycast(true);
             }
-            catch
-            {
-                // Ignore if leaving scene
-            }
+            catch { }
 
             if (wasClash)
             {
-                _restrictShopToSingleCardThisWave = false;
-                _activeRestrictedShop = false;
-                RestorePlayerBaseAutoAttackDelegate();
-                RestoreAutoAttackAfterClash();
-                RestoreSpeedAfterClash();
+                _shopPenalty.ClearWaveRestriction();
+                _castleAutoAim.RestorePlayerBaseAutoAttackDelegate();
+                _controlOverrides.RestoreAll();
                 var report = _capturedClashReportForEndWave ?? BuildLocalClashReport(completedWave);
                 _capturedClashReportForEndWave = null;
                 SubmitLocalClashReport(report);
             }
             else
             {
-                // Keep PlayerLife locked to authoritative PvP Hearts after PvE waves
                 SyncLocalPlayerLifeUI();
 
                 bool pveLost = _capturedPvELossForEndWave ||
@@ -871,8 +778,8 @@ namespace _9_Kings_Mod.Gameplay
 
                 if (pveLost)
                 {
-                    _restrictShopToSingleCardThisWave = true;
-                    _pendingDespawnLeftoverPvEEnemies = true;
+                    _shopPenalty.ArmSingleCardRestriction();
+                    _boardManager.MarkLeftoverPvEEnemiesForDespawn();
                     ShowClashToast(
                         $"YEAR {completedWave} PvE DEFEAT — 1 CARD ONLY!",
                         $"Lost battle between Clashes — shop locked to 1 random card & no rerolls. (Hearts: You {LocalHearts} - {OpponentHearts})",
@@ -882,23 +789,17 @@ namespace _9_Kings_Mod.Gameplay
                 }
                 else
                 {
-                    _restrictShopToSingleCardThisWave = false;
-                    _activeRestrictedShop = false;
-                    _pendingDespawnLeftoverPvEEnemies = false;
+                    _shopPenalty.ClearWaveRestriction();
+                    _boardManager.ClearLeftoverPvEEnemiesFlag();
                     Plugin.Log?.LogInfo($"[PvPMatch] PvE Build Year {completedWave} finished (Hearts: {LocalHearts} vs {OpponentHearts}).");
                 }
             }
 
-            // Prepare next year — preserve any future-wave Ready/Snapshot packets already received
-            // from a faster opponent so we NEVER deadlock across mismatched build speeds!
             int nextWave = completedWave + 1;
             CurrentWaveNumber = nextWave;
             LocalReady = false;
             _activeClashSnapshot = null;
-            _startCombatFiredThisWave = false;
-            _blockedDuplicateStartCombatCount = 0;
-            _loggedStalemateGateThisWave = false;
-            _castleAttackLogCountThisWave = 0;
+            _combatGuards.ResetForNewWave();
             _opponentReadyWaves.Remove(completedWave);
             _opponentSnapshotsByWave.Remove(completedWave);
 
@@ -907,22 +808,13 @@ namespace _9_Kings_Mod.Gameplay
                 TurnPhase = PvPTurnPhase.PvEBuilding;
                 if (wasClash && !Rules.IsClashWave(nextWave))
                 {
-                    // Defer clearing & hiding the opponent Clash board until CallEndWaveUIs / PlacingView.Show
-                    // so WaveEffectProcessor.ProcessEndEffects finishes cleanly with zero NRE!
-                    _pendingClearMultiplayerBoard = true;
+                    _boardManager.ScheduleDeferredMultiplayerBoardCleanup();
                 }
             }
 
             UpdateStatusBanner();
         }
 
-        /// <summary>
-        /// Called in Postfix of GameplayUI.CallEndWaveUIs once end-of-wave effects finish (BEFORE
-        /// SpawnWave() runs for the next wave).
-        /// 1. Safely clears & hides the previous Clash's opponent board before the next PvE Build wave.
-        /// 2. Safely despawns any surviving PvE enemies left on the battlefield after a lost PvE wave
-        ///    so they never linger idly during the Shop/Build phase or leak into an upcoming Clash!
-        /// </summary>
         public void OnAfterCallEndWaveUIs()
         {
             if (!IsMatchActive) return;
@@ -931,46 +823,76 @@ namespace _9_Kings_Mod.Gameplay
             FlushLeftoverPvEEnemiesCleanup("PostPvELossEndWaveUIs");
         }
 
-        public void FlushLeftoverPvEEnemiesCleanup(string context)
-        {
-            if (!IsMatchActive || Wave.Instance == null) return;
-
-            bool shouldDespawn = _pendingDespawnLeftoverPvEEnemies ||
-                                 (context == "PreClashSpawnWave" && Wave.Enemies != null && Wave.Enemies.Count > 0);
-            _pendingDespawnLeftoverPvEEnemies = false;
-
-            if (!shouldDespawn) return;
-
-            try
-            {
-                int enemyCount = Wave.Enemies != null ? Wave.Enemies.Count : 0;
-                int aliveCount = Wave.EnemiesAlive;
-                if (enemyCount > 0 || aliveCount > 0)
-                {
-                    Plugin.Log?.LogInfo(
-                        $"[PvPMatch] Despawning leftover PvE enemies ({context}: Enemies={enemyCount}, Alive={aliveCount}).");
-                    Wave.Instance.DespawnWaveEnemies();
-                    Wave.ProcessDespawn();
-                }
-            }
-            catch (Exception ex)
-            {
-                Plugin.Log?.LogWarning($"[PvPMatch] FlushLeftoverPvEEnemiesCleanup({context}) warning: {ex.Message}");
-            }
-        }
-
         public void FlushDeferredMultiplayerBoardCleanup()
         {
-            if (!IsMatchActive || !_pendingClearMultiplayerBoard) return;
-            _pendingClearMultiplayerBoard = false;
-
-            if (!Rules.IsClashWave(CurrentWaveNumber))
-            {
-                Plugin.Log?.LogInfo($"[PvPMatch] Post-effects cleanup: clearing & hiding Clash board for Year {CurrentWaveNumber} PvE Build.");
-                ConfigureWaveMode(isClash: false);
-                LogWaveIntegrity("PostClashCleanup");
-            }
+            _boardManager.FlushDeferredMultiplayerBoardCleanup(
+                IsMatchActive,
+                CurrentWaveNumber,
+                Rules.IsClashWave(CurrentWaveNumber),
+                Rules.ForceAutoAttackOnClash,
+                _syntheticOpponentSnapshots);
         }
+
+        public void FlushLeftoverPvEEnemiesCleanup(string context)
+        {
+            _boardManager.FlushLeftoverPvEEnemiesCleanup(IsMatchActive, context);
+        }
+
+        public void OnPlacingViewShown()
+        {
+            if (!IsMatchActive) return;
+            FlushDeferredMultiplayerBoardCleanup();
+            _shopPenalty.ClearWaveRestriction();
+        }
+
+        public void OnBeforeStartWave()
+        {
+            if (!IsMatchActive) return;
+            _shopPenalty.ClearWaveRestriction();
+            _controlOverrides.ResetForNewWave();
+            _combatGuards.ResetForNewWave();
+            _castleAutoAim.EnsureLocalPlayerCastleInstanceIntact("BeforeStartWave");
+        }
+
+        // ---- Subsystem Facades for Harmony Patches ----
+
+        public void OnShopCreateStoreCards(GameplayUI_ShopView shop) => _shopPenalty.OnShopCreateStoreCards(IsMatchActive, shop);
+        public void OnShopShown(GameplayUI_ShopView shop) => _shopPenalty.OnShopShown(IsMatchActive, shop);
+        public bool ShouldBlockShopReroll(GameplayUI_ShopView shop) => _shopPenalty.ShouldBlockShopReroll(IsMatchActive, shop);
+        public void OnShopHidden(GameplayUI_ShopView shop) => _shopPenalty.OnShopHidden(shop);
+
+        public void OnChangeSpeedViewShown(GameplayUI_ChangeSpeedView speedView, string source) =>
+            _controlOverrides.OnChangeSpeedViewShown(IsMatchActive, TurnPhase, speedView, source);
+
+        public bool ShouldAllowStartCombat(bool instant) =>
+            _combatGuards.ShouldAllowStartCombat(IsMatchActive, CurrentWaveNumber, instant);
+        public bool ShouldAllowStalemateUpdate() => _combatGuards.ShouldAllowStalemateUpdate(IsMatchActive);
+        public bool ShouldAllowStalemateUI() => _combatGuards.ShouldAllowStalemateUI(IsMatchActive, CurrentWaveNumber);
+        public bool ShouldAllowStalemateActivation(StalemateManager manager) =>
+            _combatGuards.ShouldAllowStalemateActivation(IsMatchActive, CurrentWaveNumber, manager);
+        public void LogStartWaveDiagnostics() =>
+            _combatGuards.LogStartWaveDiagnostics(IsMatchActive, TurnPhase, IsCurrentWaveClash, CurrentWaveNumber);
+        public void LogClashCombatDiagnostics(bool instant) =>
+            _combatGuards.LogClashCombatDiagnostics(IsMatchActive, TurnPhase, CurrentWaveNumber, instant);
+        public void LogCastleAttackEvent(CastleBase castle) =>
+            _combatGuards.LogCastleAttackEvent(IsMatchActive, TurnPhase, CurrentWaveNumber, castle);
+        public void LogBaseTargetExposed(PlayerBase playerBase) =>
+            _combatGuards.LogBaseTargetExposed(IsMatchActive, CurrentWaveNumber, playerBase);
+
+        public void OnPlayerBaseCombatOnChanged(PlayerBase pb, bool combatOn)
+        {
+            if (!IsMatchActive || pb == null) return;
+
+            bool isClashPhase = TurnPhase == PvPTurnPhase.ClashInBattle || TurnPhase == PvPTurnPhase.ClashReadyToStart;
+            if (combatOn && isClashPhase && !pb._multiplayerEnemyBase)
+            {
+                _controlOverrides.ApplyClashAuto1xSpeed(GameplayUI.ChangeSpeedView, "CombatOn");
+            }
+
+            _castleAutoAim.OnPlayerBaseCombatOnChanged(pb, combatOn, isClashPhase);
+        }
+
+        // ---- Early Exit, Rematch & Match End ----
 
         public void PrepareForEarlyExitToMenu(string source)
         {
@@ -990,19 +912,11 @@ namespace _9_Kings_Mod.Gameplay
                 if (Wave.Data != null)
                     Wave.Data.IsMultiplayer = false;
             }
-            catch
-            {
-                // Ignore if Wave.Data is already torn down
-            }
+            catch { }
 
             EndMatch($"Exited early ({source})");
         }
 
-        /// <summary>
-        /// Ends the finished match cleanly, keeps the Steam P2P lobby connected & armed,
-        /// rerolls SharedSeed if Host with SharedSeed ON, notifies opponent of Rematch,
-        /// and loads King Selection (falling back to MainMenu if needed).
-        /// </summary>
         public void RequestRematchAndGoToKingSelection()
         {
             LocalRequestedRematch = true;
@@ -1028,9 +942,6 @@ namespace _9_Kings_Mod.Gameplay
             LoadSceneSafely("KingSelection", fallbackScene: "MainMenu");
         }
 
-        /// <summary>
-        /// Exits a finished 1v1 match cleanly back to Main Menu (keeps Steam Lobby open unless user leaves).
-        /// </summary>
         public void ReturnToMainMenuFromMatchOver()
         {
             try
@@ -1044,822 +955,16 @@ namespace _9_Kings_Mod.Gameplay
             LoadSceneSafely("MainMenu", fallbackScene: null);
         }
 
-        private static void LoadSceneSafely(string preferredScene, string fallbackScene)
-        {
-            try
-            {
-                UnityEngine.Time.timeScale = 1f;
-            }
-            catch { }
-
-            try
-            {
-                string target = preferredScene;
-                if (!Core.Scene.Contains(target) && !string.IsNullOrEmpty(fallbackScene) && Core.Scene.Contains(fallbackScene))
-                {
-                    target = fallbackScene;
-                }
-
-                Plugin.Log?.LogInfo($"[PvPMatch] Loading scene '{target}' via Core.Scene.Begin().Load()...");
-                Core.Scene.Begin(target).Load();
-            }
-            catch (Exception ex)
-            {
-                Plugin.Log?.LogError($"[PvPMatch] Failed loading scene '{preferredScene}': {ex.Message}");
-                if (!string.IsNullOrEmpty(fallbackScene))
-                {
-                    try
-                    {
-                        Core.Scene.Begin(fallbackScene).Load();
-                    }
-                    catch (Exception ex2)
-                    {
-                        Plugin.Log?.LogError($"[PvPMatch] Fallback scene '{fallbackScene}' load also failed: {ex2.Message}");
-                    }
-                }
-            }
-        }
-
-        /// <summary>
-        /// Enforces the balanced PvE-defeat penalty in GameplayUI_ShopView.CreateStoreCards() Postfix:
-        /// instead of taking away your card (which causes an empty-hand death spiral), trims the 3-card
-        /// draft down to 1 random card and disables shop rerolls for that wave's reward shop.
-        /// Treasure Chests and all normal/Clash shops are completely unaffected.
-        /// </summary>
-        public void OnShopCreateStoreCards(GameplayInterface.GameplayUI_ShopView shop)
-        {
-            if (!IsMatchActive || shop == null) return;
-
-            if (!_restrictShopToSingleCardThisWave || shop.m_IsTreasureShop)
-            {
-                RestoreShopControlsIfModified(shop);
-                return;
-            }
-
-            try
-            {
-                _activeRestrictedShop = true;
-
-                var cards = shop.m_Cards;
-                int originalCount = cards != null ? cards.Count : 0;
-                string keptCardName = "none";
-
-                if (cards != null && cards.Count > 1)
-                {
-                    int keepIndex = UnityEngine.Random.Range(0, cards.Count);
-                    var keptHandCard = cards[keepIndex];
-                    keptCardName = keptHandCard?.Card != null ? keptHandCard.Card.name : $"slot#{keepIndex}";
-
-                    // Remove all other cards cleanly so exactly 1 random card remains & centers immediately
-                    for (int i = cards.Count - 1; i >= 0; i--)
-                    {
-                        if (i == keepIndex) continue;
-                        var hc = cards[i];
-                        cards.RemoveAt(i);
-                        if (hc != null && hc.gameObject != null)
-                        {
-                            hc.gameObject.SetActive(false);
-                            UnityEngine.Object.Destroy(hc.gameObject);
-                        }
-                    }
-
-                    shop.Update_HolderPosition();
-                    shop.UpdateNavigations();
-                }
-
-                ApplyRestrictedShopUI(shop);
-
-                Plugin.Log?.LogInfo(
-                    $"[PvPMatch] PvE defeat penalty applied: trimmed shop from {originalCount} cards -> 1 random card ('{keptCardName}'), rerolls disabled.");
-            }
-            catch (Exception ex)
-            {
-                Plugin.Log?.LogWarning($"[PvPMatch] OnShopCreateStoreCards penalty warning: {ex.Message}");
-            }
-        }
-
-        public void OnShopShown(GameplayInterface.GameplayUI_ShopView shop)
-        {
-            if (!IsMatchActive || shop == null) return;
-
-            if (_activeRestrictedShop && !shop.m_IsTreasureShop)
-            {
-                ApplyRestrictedShopUI(shop);
-            }
-            else if (!_restrictShopToSingleCardThisWave || shop.m_IsTreasureShop)
-            {
-                RestoreShopControlsIfModified(shop);
-            }
-        }
-
-        public bool ShouldBlockShopReroll(GameplayInterface.GameplayUI_ShopView shop)
-        {
-            if (!IsMatchActive || shop == null || shop.m_IsTreasureShop) return false;
-            if (!_activeRestrictedShop && !_restrictShopToSingleCardThisWave) return false;
-
-            Plugin.Log?.LogInfo("[PvPMatch] Blocked shop reroll due to PvE Build defeat penalty.");
-            return true;
-        }
-
-        public void OnShopHidden(GameplayInterface.GameplayUI_ShopView shop)
-        {
-            if (shop != null)
-            {
-                RestoreShopControlsIfModified(shop);
-            }
-
-            if (_activeRestrictedShop)
-            {
-                _activeRestrictedShop = false;
-                _restrictShopToSingleCardThisWave = false;
-            }
-        }
-
-        private void ApplyRestrictedShopUI(GameplayInterface.GameplayUI_ShopView shop)
-        {
-            try
-            {
-                if (shop.m_RerollButton != null)
-                {
-                    shop.m_RerollButton.interactable = false;
-                    shop.m_RerollButton.gameObject.SetActive(false);
-                    _hidShopRerollButton = true;
-                }
-
-                if (shop.m_Title != null)
-                {
-                    if (_savedShopTitleText == null)
-                        _savedShopTitleText = shop.m_Title.text;
-                    shop.m_Title.text = "PvE DEFEAT - 1 CARD ONLY";
-                }
-            }
-            catch { }
-        }
-
-        private void RestoreShopControlsIfModified(GameplayInterface.GameplayUI_ShopView shop)
-        {
-            try
-            {
-                if (_hidShopRerollButton && shop.m_RerollButton != null)
-                {
-                    shop.m_RerollButton.gameObject.SetActive(true);
-                    shop.m_RerollButton.interactable = true;
-                    _hidShopRerollButton = false;
-                }
-
-                if (_savedShopTitleText != null && shop.m_Title != null)
-                {
-                    shop.m_Title.text = _savedShopTitleText;
-                    _savedShopTitleText = null;
-                }
-            }
-            catch { }
-        }
-
-        public void OnPlacingViewShown()
-        {
-            if (!IsMatchActive) return;
-
-            FlushDeferredMultiplayerBoardCleanup();
-
-            // Once PlacingView opens, clear any leftover wave shop-restriction flag so manually
-            // triggered build-phase shops (e.g. Treasure Chests) work completely normally.
-            _restrictShopToSingleCardThisWave = false;
-            _activeRestrictedShop = false;
-        }
-
-        public void OnBeforeStartWave()
-        {
-            if (!IsMatchActive) return;
-            _restrictShopToSingleCardThisWave = false;
-            _activeRestrictedShop = false;
-            _appliedClash1xThisWave = false;
-            _startCombatFiredThisWave = false;
-            _startCombatLogCountThisWave = 0;
-            _blockedDuplicateStartCombatCount = 0;
-            _loggedStalemateGateThisWave = false;
-            _castleAttackLogCountThisWave = 0;
-            EnsureLocalPlayerCastleInstanceIntact("BeforeStartWave");
-        }
-
-        public bool ShouldAllowStartCombat(bool instant)
-        {
-            if (!IsMatchActive)
-            {
-                _lastStartCombatAllowed = true;
-                return true;
-            }
-
-            if (_startCombatFiredThisWave)
-            {
-                _lastStartCombatAllowed = false;
-                _blockedDuplicateStartCombatCount++;
-                if (_blockedDuplicateStartCombatCount == 1)
-                {
-                    Plugin.Log?.LogInfo(
-                        $"[PvPMatch] Blocked duplicate StartCombat(instant={instant}) re-entry on Year {CurrentWaveNumber} " +
-                        $"(Ready A:{Wave.AlliesReady}/{Wave.TotalAllies}, E:{Wave.EnemiesReady}/{Wave.TotalEnemies}, CombatOn={Wave.Data?.CombatOn}).");
-                }
-                return false;
-            }
-
-            _startCombatFiredThisWave = true;
-            _lastStartCombatAllowed = true;
-            return true;
-        }
-
-        /// <summary>
-        /// Called from Postfix of Core.Kingdoms.PlayerBase.CombatOn_Change(bool combatOn).
-        /// During 1v1 Clashes, applies symmetrically to BOTH PlayerBase and MultiplayerEnemyBase:
-        /// 1. 1.5s opening-shot hold so neither Castle whiffs its first volley while armies sprint to mid-field.
-        /// 2. Smart Cluster + Lead Auto-Aim for AoE/lobbed Castles (Ent, Castle, Stronghold, Bastion)
-        ///    so volleys target the densest living enemy clump (or exposed Castle) instead of stray outliers.
-        /// </summary>
-        public void OnPlayerBaseCombatOnChanged(Core.Kingdoms.PlayerBase pb, bool combatOn)
-        {
-            if (!IsMatchActive || pb == null) return;
-
-            if (!combatOn)
-            {
-                if (!pb._multiplayerEnemyBase)
-                    RestorePlayerBaseAutoAttackDelegate();
-                return;
-            }
-
-            if (TurnPhase != PvPTurnPhase.ClashInBattle && TurnPhase != PvPTurnPhase.ClashReadyToStart)
-                return;
-
-            try
-            {
-                // Ensure Clash runs at true 1x speed once CombatOn flips true (after ChangeSpeedView initializes)
-                if (!pb._multiplayerEnemyBase)
-                {
-                    ApplyClashAuto1xSpeed(GameplayInterface.GameplayUI.ChangeSpeedView, "CombatOn");
-                }
-
-                // 1. Symmetric 1.5s opening-shot hold on both Castles
-                const float ClashOpeningHoldSeconds = 1.5f;
-                float holdUntil = UnityEngine.Time.time + ClashOpeningHoldSeconds;
-                if (pb._nextAttackTime < holdUntil)
-                {
-                    pb._nextAttackTime = holdUntil;
-                }
-
-                // 2. Smart Cluster + Lead Auto-Aim for AoE/lobbed Castles (leaves Wat/Citadel/Mothership/Pagoda native)
-                if (IsAoEClusterTargetCastle(pb, out float leadSeconds))
-                {
-                    InstallSmartClusterAutoAim(pb, leadSeconds);
-                }
-            }
-            catch (Exception ex)
-            {
-                Plugin.Log?.LogWarning($"[PvPMatch] OnPlayerBaseCombatOnChanged warning: {ex.Message}");
-            }
-        }
-
-        private static bool IsAoEClusterTargetCastle(Core.Kingdoms.PlayerBase pb, out float leadSeconds)
-        {
-            leadSeconds = 0.65f;
-            var area = pb?._targetArea;
-            if (area == null || area.InPlot == null) return false;
-
-            for (int i = 0; i < area.InPlot.Count; i++)
-            {
-                var ent = area.InPlot[i];
-                if (ent == null || ent.Pointer == IntPtr.Zero) continue;
-
-                if (ent.TryCast<Core.Entities.Castle>() != null)
-                {
-                    leadSeconds = 0.75f; // Boulder flight time
-                    return true;
-                }
-                if (ent.TryCast<Core.Entities.Ent>() != null)
-                {
-                    leadSeconds = 0.55f; // Grass/root eruption delay
-                    return true;
-                }
-                if (ent.TryCast<Core.Entities.Stronghold>() != null)
-                {
-                    leadSeconds = 0.60f;
-                    return true;
-                }
-                if (ent.TryCast<Core.Entities.Bastion>() != null)
-                {
-                    leadSeconds = 0.45f;
-                    return true;
-                }
-            }
-
-            return false;
-        }
-
-        private void InstallSmartClusterAutoAim(Core.Kingdoms.PlayerBase pb, float leadSeconds)
-        {
-            var origDelegate = pb._autoAttackPosition;
-            if (origDelegate == null) return;
-
-            bool isEnemyBase = pb._multiplayerEnemyBase;
-
-            // Avoid double-wrapping if already wrapped
-            if (!isEnemyBase && _wrappedPlayerBaseAutoAttackPos != null &&
-                origDelegate.Pointer == _wrappedPlayerBaseAutoAttackPos.Pointer)
-            {
-                return;
-            }
-            if (isEnemyBase && _wrappedEnemyBaseAutoAttackPos != null &&
-                origDelegate.Pointer == _wrappedEnemyBaseAutoAttackPos.Pointer)
-            {
-                return;
-            }
-
-            if (!isEnemyBase)
-                _savedPlayerBaseAutoAttackPos = origDelegate;
-
-            var wrapped = Il2CppInterop.Runtime.DelegateSupport.ConvertDelegate<Il2CppSystem.Func<UnityEngine.Vector3>>(
-                new Func<UnityEngine.Vector3>(() => ComputeSmartCastleTargetPosition(pb, isEnemyBase, leadSeconds, origDelegate)));
-
-            pb._autoAttackPosition = wrapped;
-            if (!isEnemyBase)
-                _wrappedPlayerBaseAutoAttackPos = wrapped;
-            else
-                _wrappedEnemyBaseAutoAttackPos = wrapped;
-
-            Plugin.Log?.LogInfo(
-                $"[PvPMatch] Smart Cluster+Lead Auto-Aim enabled for {(isEnemyBase ? "ENEMY" : "PLAYER")} AoE Castle " +
-                $"(openingHold=1.50s, lead={leadSeconds:0.00}s).");
-        }
-
-        private void RestorePlayerBaseAutoAttackDelegate()
-        {
-            try
-            {
-                if (_savedPlayerBaseAutoAttackPos != null && Wave.PlayerBase != null)
-                {
-                    Wave.PlayerBase._autoAttackPosition = _savedPlayerBaseAutoAttackPos;
-                }
-            }
-            catch
-            {
-                // Ignore if scene is tearing down
-            }
-            finally
-            {
-                _savedPlayerBaseAutoAttackPos = null;
-                _wrappedPlayerBaseAutoAttackPos = null;
-                _wrappedEnemyBaseAutoAttackPos = null;
-            }
-        }
-
-        private static UnityEngine.Vector3 ComputeSmartCastleTargetPosition(
-            Core.Kingdoms.PlayerBase pb,
-            bool isEnemyCastle,
-            float leadSeconds,
-            Il2CppSystem.Func<UnityEngine.Vector3> fallback)
-        {
-            try
-            {
-                var targetList = isEnemyCastle ? Wave.Allies : Wave.Enemies;
-                if (targetList == null || targetList.Count == 0)
-                    return fallback != null ? fallback.Invoke() : UnityEngine.Vector3.zero;
-
-                // Determine Castle's actual blast radius (falls back to 3.5 world units)
-                float blastRadius = 3.5f;
-                try
-                {
-                    if (pb != null && pb._getAttackCircleRadius != null)
-                    {
-                        var rad = pb._getAttackCircleRadius.Invoke();
-                        float r = Math.Max(rad.x, rad.y);
-                        if (r >= 0.75f && r <= 15f)
-                            blastRadius = r;
-                    }
-                }
-                catch { }
-
-                // Sample up to 40 living enemy troops (keeps late-game 500-unit Clashes < 0.05ms!)
-                const int MaxSamples = 40;
-                int totalCount = targetList.Count;
-                int stride = totalCount > MaxSamples ? Math.Max(1, totalCount / MaxSamples) : 1;
-
-                var predictedPositions = new List<UnityEngine.Vector3>(Math.Min(totalCount, MaxSamples + 4));
-                Core.Entities.Troop exposedBaseTarget = null;
-
-                for (int i = 0; i < totalCount; i += stride)
-                {
-                    var t = targetList[i];
-                    if (t == null || t.Pointer == IntPtr.Zero || t.CurrentHP <= 0) continue;
-                    if (t.gameObject == null || !t.gameObject.activeInHierarchy) continue;
-
-                    if (t.TryCast<Core.Entities.PlayerBaseTarget>() != null)
-                    {
-                        exposedBaseTarget = t;
-                        continue;
-                    }
-
-                    var pos = t.Position;
-                    // Apply movement lead only while marching (stationary attacking troops get zero lead)
-                    if (!t.IsEnemyOnAttackRange && leadSeconds > 0f)
-                    {
-                        UnityEngine.Vector3 dest = t.m_AttackEntity != null && t.m_AttackEntity.Pointer != IntPtr.Zero
-                            ? t.m_AttackEntity.Position
-                            : t.TargetBattlePoint;
-                        UnityEngine.Vector3 delta = dest - pos;
-                        float distSq = delta.x * delta.x + delta.y * delta.y;
-                        if (distSq > 0.25f)
-                        {
-                            float dist = (float)Math.Sqrt(distSq);
-                            float speed = (float)Math.Clamp(t.GetMoveSpeed(), 0.0, 12.0);
-                            float leadDist = Math.Min(dist * 0.75f, Math.Min(speed * leadSeconds, 2.8f));
-                            pos = new UnityEngine.Vector3(
-                                pos.x + (delta.x / dist) * leadDist,
-                                pos.y + (delta.y / dist) * leadDist,
-                                pos.z);
-                        }
-                    }
-
-                    predictedPositions.Add(pos);
-                }
-
-                // If striding skipped the exposed base target or zero regular troops remain, check exact base target
-                if (predictedPositions.Count == 0)
-                {
-                    if (exposedBaseTarget != null)
-                        return exposedBaseTarget.Position;
-
-                    var oppBase = isEnemyCastle ? Wave.PlayerBase : Wave.MultiplayerEnemyBase;
-                    if (oppBase != null && oppBase.HasTarget && oppBase._target != null)
-                        return oppBase._target.Position;
-
-                    return fallback != null ? fallback.Invoke() : UnityEngine.Vector3.zero;
-                }
-
-                // Score each sampled unit's blast neighborhood and aim at the centroid of the densest cluster
-                UnityEngine.Vector3 castlePos = pb != null ? pb.transform.position : UnityEngine.Vector3.zero;
-                float radiusSq = blastRadius * blastRadius;
-                int bestIndex = 0;
-                float bestScore = -1f;
-
-                int n = predictedPositions.Count;
-                for (int i = 0; i < n; i++)
-                {
-                    var center = predictedPositions[i];
-                    int clusterHits = 0;
-                    for (int j = 0; j < n; j++)
-                    {
-                        float dx = predictedPositions[j].x - center.x;
-                        float dy = predictedPositions[j].y - center.y;
-                        if (dx * dx + dy * dy <= radiusSq)
-                            clusterHits++;
-                    }
-
-                    // Tie-breaker slightly favors frontline clusters closer to this Castle
-                    float cdx = center.x - castlePos.x;
-                    float cdy = center.y - castlePos.y;
-                    float distToCastle = (float)Math.Sqrt(cdx * cdx + cdy * cdy);
-                    float score = clusterHits + (1f / (1f + distToCastle * 0.1f)) * 0.35f;
-
-                    if (score > bestScore)
-                    {
-                        bestScore = score;
-                        bestIndex = i;
-                    }
-                }
-
-                // Compute centroid of the winning cluster so AoE lands dead-center on the group
-                var winCenter = predictedPositions[bestIndex];
-                float sumX = 0f, sumY = 0f;
-                int count = 0;
-                for (int j = 0; j < n; j++)
-                {
-                    float dx = predictedPositions[j].x - winCenter.x;
-                    float dy = predictedPositions[j].y - winCenter.y;
-                    if (dx * dx + dy * dy <= radiusSq)
-                    {
-                        sumX += predictedPositions[j].x;
-                        sumY += predictedPositions[j].y;
-                        count++;
-                    }
-                }
-
-                if (count > 0)
-                    return new UnityEngine.Vector3(sumX / count, sumY / count, winCenter.z);
-
-                return winCenter;
-            }
-            catch
-            {
-                return fallback != null ? fallback.Invoke() : UnityEngine.Vector3.zero;
-            }
-        }
-
-        public bool ShouldAllowStalemateUpdate()
-        {
-            if (!IsMatchActive || Wave.Instance == null || Wave.Data == null)
-                return true;
-
-            if (!Wave.Data.CombatOn)
-                return true;
-
-            float battleDur = Wave.CurrentBattleDuration;
-            int alliesAlive = Wave.AlliesAlive;
-            int enemiesAlive = Wave.EnemiesAlive;
-
-            // Require an extended period of battle before stalemate can ever start ticking:
-            // - 120s of battle time whenever troops are still alive or fighting
-            // - 45s minimum even if zero troops remain (gives Castles/Towers plenty of time to finish)
-            const float ExtendedClashStalemateSeconds = 120f;
-            const float ZeroTroopStalemateFloorSeconds = 45f;
-
-            bool noTroopsAlive = alliesAlive <= 0 && enemiesAlive <= 0;
-            float requiredSeconds = noTroopsAlive ? ZeroTroopStalemateFloorSeconds : ExtendedClashStalemateSeconds;
-
-            if (battleDur < requiredSeconds)
-            {
-                if (Wave.Data.StalemateActive)
-                    Wave.Data.StalemateActive = false;
-                return false;
-            }
-
-            return true;
-        }
-
-        public bool ShouldAllowStalemateUI()
-        {
-            if (!IsMatchActive) return true;
-            bool allow = ShouldAllowStalemateUpdate();
-            if (!allow && !_loggedStalemateGateThisWave)
-            {
-                _loggedStalemateGateThisWave = true;
-                float battleDur = Wave.Instance != null ? Wave.CurrentBattleDuration : 0f;
-                Plugin.Log?.LogInfo(
-                    $"[PvPMatch] Blocked early GameplayUI_Stalemate.Show() on Y{CurrentWaveNumber} (battleDur={battleDur:0.0}s).");
-            }
-            return allow;
-        }
-
-        public bool ShouldAllowStalemateActivation(StalemateSystem.StalemateManager manager)
-        {
-            if (!IsMatchActive) return true;
-
-            float battleDur = Wave.Instance != null ? Wave.CurrentBattleDuration : 0f;
-            int alliesAlive = Wave.Instance != null ? Wave.AlliesAlive : 0;
-            int enemiesAlive = Wave.Instance != null ? Wave.EnemiesAlive : 0;
-            bool pBaseTarget = Wave.PlayerBase != null && Wave.PlayerBase.HasTarget;
-            bool eBaseTarget = Wave.MultiplayerEnemyBase != null && Wave.MultiplayerEnemyBase.HasTarget;
-
-            const float ExtendedClashStalemateSeconds = 120f;
-            const float ZeroTroopStalemateFloorSeconds = 45f;
-
-            bool noTroopsAlive = alliesAlive <= 0 && enemiesAlive <= 0;
-            float requiredSeconds = noTroopsAlive ? ZeroTroopStalemateFloorSeconds : ExtendedClashStalemateSeconds;
-            bool allow = battleDur >= requiredSeconds;
-
-            if (!_loggedStalemateGateThisWave || allow)
-            {
-                _loggedStalemateGateThisWave = true;
-                float actSec = manager != null ? manager._combatActivatedSeconds : -1f;
-                float lastDmg = manager != null ? manager._lastDamageTime : -1f;
-                Plugin.Log?.LogInfo(
-                    $"[PvPMatch] StalemateManager.OnEnableStalemate -> {(allow ? "ALLOWED" : "BLOCKED")} " +
-                    $"(Y{CurrentWaveNumber}, battleDur={battleDur:0.0}s, req={requiredSeconds:0.0}s, " +
-                    $"_combatAct={actSec:0.0}, _lastDmg={lastDmg:0.0}, time={UnityEngine.Time.time:0.0}, " +
-                    $"Alive A:{alliesAlive}/E:{enemiesAlive}, BaseTargets P:{pBaseTarget}/E:{eBaseTarget})");
-            }
-
-            if (!allow && Wave.Data != null)
-            {
-                Wave.Data.StalemateActive = false;
-            }
-
-            return allow;
-        }
-
-        public void LogCastleAttackEvent(Core.Entities.CastleBase castle)
-        {
-            if (!IsMatchActive || TurnPhase != PvPTurnPhase.ClashInBattle) return;
-            if (_castleAttackLogCountThisWave >= 6) return;
-            _castleAttackLogCountThisWave++;
-
-            float dur = Wave.Instance != null ? Wave.CurrentBattleDuration : 0f;
-            var pb = castle != null && castle.IsMultiplayerEnemy ? Wave.MultiplayerEnemyBase : Wave.PlayerBase;
-            double delay = pb != null ? pb.attackDelay : -1;
-            float nextAtk = pb != null ? pb._nextAttackTime : -1f;
-            bool forceAuto = pb != null && pb.forceAutoAttack;
-            var aim = pb != null ? pb.AimingPosition : UnityEngine.Vector3.zero;
-
-            Plugin.Log?.LogInfo(
-                $"[PvPMatch] CastleAttack #{_castleAttackLogCountThisWave} (Y{CurrentWaveNumber}, dur={dur:0.00}s): " +
-                $"side={(castle != null && castle.IsMultiplayerEnemy ? "ENEMY" : "PLAYER")}, " +
-                $"delay={delay:0.00}s, nextAtk={nextAtk:0.00}, forceAuto={forceAuto}, aim=({aim.x:0.0},{aim.y:0.0})");
-        }
-
-        public void LogBaseTargetExposed(Core.Kingdoms.PlayerBase playerBase)
-        {
-            if (!IsMatchActive || playerBase == null) return;
-            float dur = Wave.Instance != null ? Wave.CurrentBattleDuration : 0f;
-            Plugin.Log?.LogInfo(
-                $"[PvPMatch] PlayerBase.ExposeTarget (Y{CurrentWaveNumber}, dur={dur:0.00}s): " +
-                $"side={(playerBase._multiplayerEnemyBase ? "ENEMY" : "PLAYER")}, " +
-                $"HasTarget={playerBase.HasTarget}, AlliesAlive={Wave.AlliesAlive}, EnemiesAlive={Wave.EnemiesAlive}");
-        }
-
-        private void CacheLocalPlayerCastleIfValid()
-        {
-            try
-            {
-                var inst = Core.Entities.CastleBase.Instance;
-                if (inst != null && inst.Pointer != IntPtr.Zero && !inst.IsMultiplayerEnemy)
-                {
-                    _cachedLocalPlayerCastle = inst;
-                }
-            }
-            catch
-            {
-                // Ignore during teardown
-            }
-        }
-
-        private void EnsureLocalPlayerCastleInstanceIntact(string context)
-        {
-            try
-            {
-                var inst = Core.Entities.CastleBase.Instance;
-                if (inst != null && inst.Pointer != IntPtr.Zero && !inst.IsMultiplayerEnemy)
-                {
-                    _cachedLocalPlayerCastle = inst;
-                    return;
-                }
-
-                if (_cachedLocalPlayerCastle != null && _cachedLocalPlayerCastle.Pointer != IntPtr.Zero)
-                {
-                    Plugin.Log?.LogWarning(
-                        $"[PvPMatch] Restored CastleBase.Instance to local player castle ({context}; " +
-                        $"was {(inst == null ? "null" : "MultiplayerEnemy")}).");
-                    Core.Entities.CastleBase.Instance = _cachedLocalPlayerCastle;
-                }
-            }
-            catch
-            {
-                // Ignore
-            }
-        }
-
-        public void LogStartWaveDiagnostics()
-        {
-            if (!IsMatchActive) return;
-
-            if (TurnPhase == PvPTurnPhase.ClashInBattle || IsCurrentWaveClash)
-            {
-                LogWaveIntegrity($"Clash Y{CurrentWaveNumber} StartWave");
-                _pendingMidClashInspection = true;
-                _midClashInspectionDueUtc = DateTime.UtcNow.AddSeconds(1.5);
-            }
-        }
-
-        public void LogClashCombatDiagnostics(bool instant)
-        {
-            if (!IsMatchActive || !_lastStartCombatAllowed) return;
-
-            _startCombatLogCountThisWave++;
-            if (_startCombatLogCountThisWave > 3) return;
-
-            string tag = TurnPhase == PvPTurnPhase.ClashInBattle
-                ? $"Clash Y{CurrentWaveNumber} StartCombat#{_startCombatLogCountThisWave}(instant={instant})"
-                : $"PvE Y{CurrentWaveNumber} StartCombat#{_startCombatLogCountThisWave}(instant={instant})";
-            LogWaveIntegrity(tag);
-        }
-
-        private void LogWaveIntegrity(string tag)
-        {
-            try
-            {
-                int allies = Wave.Allies != null ? Wave.Allies.Count : -1;
-                int enemies = Wave.Enemies != null ? Wave.Enemies.Count : -1;
-                int entities = Wave.Entities != null ? Wave.Entities.Count : -1;
-                int valid = Wave.ValidTroops != null ? Wave.ValidTroops.Count : -1;
-                int despawnQ = Wave.DespawnQueue != null ? Wave.DespawnQueue.Count : -1;
-                int aMelee = Wave.PlayerMeleeTroops != null ? Wave.PlayerMeleeTroops.count : -1;
-                int aRanged = Wave.PlayerRangedTroops != null ? Wave.PlayerRangedTroops.count : -1;
-                int aNotPrio = Wave.PlayerNotPriorityTroops != null ? Wave.PlayerNotPriorityTroops.count : -1;
-                int eMelee = Wave.EnemyMeleeTroops != null ? Wave.EnemyMeleeTroops.count : -1;
-                int eRanged = Wave.EnemyRangedTroops != null ? Wave.EnemyRangedTroops.count : -1;
-                int eNotPrio = Wave.EnemyNotPriorityTroops != null ? Wave.EnemyNotPriorityTroops.count : -1;
-                bool pBaseTarget = Wave.PlayerBase != null && Wave.PlayerBase.HasTarget;
-                bool eBaseTarget = Wave.MultiplayerEnemyBase != null && Wave.MultiplayerEnemyBase.HasTarget;
-                bool combatOn = Wave.Data != null && Wave.Data.CombatOn;
-                bool canAct = Wave.Data != null && Wave.Data.EntitiesCanAct;
-                bool isMp = Wave.Data != null && Wave.Data.IsMultiplayer;
-
-                int enemyAreaEntities = 0;
-                var enemyAreas = KingdomAreaManager.multiplayerEnemyAreas;
-                if (enemyAreas != null)
-                {
-                    for (int i = 0; i < enemyAreas.Length; i++)
-                    {
-                        var area = enemyAreas[i];
-                        if (area != null && area.InPlot != null)
-                            enemyAreaEntities += area.InPlot.Count;
-                    }
-                }
-
-                Plugin.Log?.LogInfo(
-                    $"[PvPMatch] {tag}: IsMP={isMp}, CombatOn={combatOn}, CanAct={canAct} | " +
-                    $"Allies={allies} (Ready={Wave.AlliesReady}/{Wave.TotalAllies}, Alive={Wave.AlliesAlive}, M:{aMelee}/R:{aRanged}/NP:{aNotPrio}) | " +
-                    $"Enemies={enemies} (Ready={Wave.EnemiesReady}/{Wave.TotalEnemies}, Alive={Wave.EnemiesAlive}, M:{eMelee}/R:{eRanged}/NP:{eNotPrio}) | " +
-                    $"Entities={entities}, Valid={valid}, EnemyPlotEnts={enemyAreaEntities}, DespawnQ={despawnQ} | " +
-                    $"BaseTargets=P:{pBaseTarget}/E:{eBaseTarget}");
-            }
-            catch (Exception ex)
-            {
-                Plugin.Log?.LogWarning($"[PvPMatch] {tag} diagnostics warning: {ex.Message}");
-            }
-        }
-
-        private void LogMidClashEntityDiagnostics()
-        {
-            if (!IsMatchActive || TurnPhase != PvPTurnPhase.ClashInBattle) return;
-
-            try
-            {
-                LogWaveIntegrity($"Clash Y{CurrentWaveNumber} MidCombat(+1.5s)");
-
-                if (Wave.Allies != null && Wave.Allies.Count > 0)
-                {
-                    var a = Wave.Allies[0];
-                    if (a != null)
-                    {
-                        Plugin.Log?.LogInfo(
-                            $"[PvPMatch] Sample Ally[0]: name={a.name}, IsEnemy={a.IsEnemy}, IsMpEnemy={a.IsMultiplayerEnemy}, " +
-                            $"Range={a.Range}, HP={a.CurrentHP:0.0}, CanAtk={a.CanAttack}, Blk={a.AttackBlocked}, " +
-                            $"HasTargetCol={a.TargetCollection != null}, AtkTarget={a.m_AttackEntity?.name ?? "null"}, " +
-                            $"idx={a.indexInTroopsList}, pos=({a.Position.x:0.1},{a.Position.y:0.1})");
-                    }
-                }
-
-                Core.Entities.Troop sampleEnemy = null;
-                int nonNullWaveEnemies = 0;
-                if (Wave.Enemies != null)
-                {
-                    for (int i = 0; i < Wave.Enemies.Count; i++)
-                    {
-                        var e = Wave.Enemies[i];
-                        if (e != null && e.Pointer != IntPtr.Zero)
-                        {
-                            nonNullWaveEnemies++;
-                            if (sampleEnemy == null) sampleEnemy = e;
-                        }
-                    }
-                }
-                if (sampleEnemy == null && KingdomAreaManager.multiplayerEnemyAreas != null)
-                {
-                    var areas = KingdomAreaManager.multiplayerEnemyAreas;
-                    for (int i = 0; i < areas.Length && sampleEnemy == null; i++)
-                    {
-                        var area = areas[i];
-                        if (area == null || !area.IsTroop || area.InPlot == null) continue;
-                        for (int j = 0; j < area.InPlot.Count; j++)
-                        {
-                            sampleEnemy = area.InPlot[j]?.TryCast<Core.Entities.Troop>();
-                            if (sampleEnemy != null) break;
-                        }
-                    }
-                }
-
-                if (sampleEnemy != null)
-                {
-                    bool inWaveEnemies = Wave.Enemies != null && Wave.Enemies.Contains(sampleEnemy);
-                    bool inWaveEntities = Wave.Entities != null && Wave.Entities.Contains(sampleEnemy);
-                    Plugin.Log?.LogInfo(
-                        $"[PvPMatch] Sample Enemy[0] (nonNullWaveEnemies={nonNullWaveEnemies}): name={sampleEnemy.name}, IsEnemy={sampleEnemy.IsEnemy}, IsMpEnemy={sampleEnemy.IsMultiplayerEnemy}, " +
-                        $"Range={sampleEnemy.Range}, HP={sampleEnemy.CurrentHP:0.0}, CanAtk={sampleEnemy.CanAttack}, Blk={sampleEnemy.AttackBlocked}, " +
-                        $"HasTargetCol={sampleEnemy.TargetCollection != null}, inWaveEnemies={inWaveEnemies}, inWaveEntities={inWaveEntities}, " +
-                        $"AtkTarget={sampleEnemy.m_AttackEntity?.name ?? "null"}, idx={sampleEnemy.indexInTroopsList}, " +
-                        $"pos=({sampleEnemy.Position.x:0.1},{sampleEnemy.Position.y:0.1})");
-                }
-                else
-                {
-                    Plugin.Log?.LogWarning($"[PvPMatch] Sample Enemy[0]: NONE found (nonNullWaveEnemies={nonNullWaveEnemies})!");
-                }
-            }
-            catch (Exception ex)
-            {
-                Plugin.Log?.LogWarning($"[PvPMatch] MidCombat diagnostics warning: {ex.Message}");
-            }
-        }
-
         public void EndMatch(string reason)
         {
             if (!IsMatchActive) return;
             Plugin.Log?.LogInfo($"[PvPMatch] Ending 1v1 PvP match: {reason}");
 
-            // Keep official-server isolation shield active for 15s to block any trailing end-of-run coroutines
             _serverShieldCooldownUntilUtc = DateTime.UtcNow.AddSeconds(15);
 
-            RestorePlayerBaseAutoAttackDelegate();
-            RestoreAutoAttackAfterClash();
-            RestoreSpeedAfterClash();
+            _castleAutoAim.RestorePlayerBaseAutoAttackDelegate();
+            _controlOverrides.RestoreAll();
 
-            // Clear our synthetic MultiplayerSession so 9 Kings never attempts to submit/abandon runId 999001
             try
             {
                 var session = MultiplayerManager.Session;
@@ -1902,307 +1007,62 @@ namespace _9_Kings_Mod.Gameplay
             _opponentClashReportsByWave.Clear();
             _resolvedClashWaves.Clear();
             _capturedClashReportForEndWave = null;
+            _capturedPvELossForEndWave = false;
             _syntheticOpponentRun = null;
             _syntheticOpponentSnapshots = null;
-            _pendingPrepareClashOnNextUpdate = false;
-            _waitingForOldBoardDespawn = false;
-            _oldBoardDespawnClearFrames = 0;
-            _waitingForClashBoardReady = false;
-            _lastPolledEnemyEntities = -1;
-            _stableReadyFrames = 0;
-            _pendingClearMultiplayerBoard = false;
-            _pendingDespawnLeftoverPvEEnemies = false;
-            _restrictShopToSingleCardThisWave = false;
-            _activeRestrictedShop = false;
-            _hidShopRerollButton = false;
-            _savedShopTitleText = null;
-            _capturedPvELossForEndWave = false;
             _hasEnteredGameplayScene = false;
-            _startCombatLogCountThisWave = 0;
-            _startCombatFiredThisWave = false;
-            _lastStartCombatAllowed = false;
-            _blockedDuplicateStartCombatCount = 0;
-            _loggedStalemateGateThisWave = false;
-            _castleAttackLogCountThisWave = 0;
-            _cachedLocalPlayerCastle = null;
-            _savedPlayerBaseAutoAttackPos = null;
-            _wrappedPlayerBaseAutoAttackPos = null;
-            _wrappedEnemyBaseAutoAttackPos = null;
-            _pendingMidClashInspection = false;
             ClashToastTitle = string.Empty;
             ClashToastSubtitle = string.Empty;
             ClashToastTone = 0;
             _clashToastExpiresUtc = DateTime.MinValue;
             BypassTurnGateOnce = false;
 
+            _boardManager.Reset();
+            _shopPenalty.Reset();
+            _controlOverrides.ResetState();
+            _combatGuards.ResetAll();
+            _castleAutoAim.Reset();
+
             UpdateStatusBanner();
         }
 
-        // ---- PvE vs Clash Switching & Auto-Attack Enforcement ----
-
-        private void ConfigureWaveMode(bool isClash)
-        {
-            if (!isClash && (HasAnyPlacedMultiplayerEnemyArea() || Wave.CurrentMultiplayerEnemySnapshot != null))
-            {
-                ClearMultiplayerBoard();
-            }
-
-            if (Wave.Data != null)
-            {
-                Wave.Data.IsMultiplayer = isClash;
-            }
-
-            SetMultiplayerBoardVisible(isClash);
-
-            if (isClash)
-            {
-                EnforceAutoAttackForClash();
-            }
-        }
-
-        private static bool HasAnyPlacedMultiplayerEnemyArea()
-        {
-            var enemyAreas = KingdomAreaManager.multiplayerEnemyAreas;
-            if (enemyAreas == null) return false;
-
-            for (int i = 0; i < enemyAreas.Length; i++)
-            {
-                var area = enemyAreas[i];
-                if (area == null) continue;
-                if (area.HasPlaced ||
-                    (area.InPlot != null && area.InPlot.Count > 0) ||
-                    (area.Skeletons != null && area.Skeletons.Count > 0))
-                {
-                    return true;
-                }
-            }
-
-            return false;
-        }
-
-        /// <summary>
-        /// Clears the opponent's Clash board exclusively through 9 Kings' native KingdomArea.ClearInternal
-        /// lifecycle. NEVER manually mutate Wave.Entities, Wave.EntityTransforms, Wave.EntityDatas,
-        /// Wave.ValidTroops, or Wave.ClearTargetCollections — those are parallel job-system arrays
-        /// indexed by Entity.indexInTroopsList and are kept in lockstep by Entity.OnDestroy/Dispose.
-        /// </summary>
-        private static void ClearMultiplayerBoard()
+        private static void LoadSceneSafely(string preferredScene, string fallbackScene)
         {
             try
             {
-                if (Wave.Instance == null) return;
-                Instance.CacheLocalPlayerCastleIfValid();
+                UnityEngine.Time.timeScale = 1f;
+            }
+            catch { }
 
-                var enemyAreas = KingdomAreaManager.multiplayerEnemyAreas;
-                if (enemyAreas != null)
+            try
+            {
+                string target = preferredScene;
+                if (!Core.Scene.Contains(target) && !string.IsNullOrEmpty(fallbackScene) && Core.Scene.Contains(fallbackScene))
                 {
-                    for (int i = 0; i < enemyAreas.Length; i++)
+                    target = fallbackScene;
+                }
+
+                Plugin.Log?.LogInfo($"[PvPMatch] Loading scene '{target}' via Core.Scene.Begin().Load()...");
+                Core.Scene.Begin(target).Load();
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log?.LogError($"[PvPMatch] Failed loading scene '{preferredScene}': {ex.Message}");
+                if (!string.IsNullOrEmpty(fallbackScene))
+                {
+                    try
                     {
-                        var area = enemyAreas[i];
-                        if (area == null) continue;
-
-                        if (!area.gameObject.activeSelf)
-                            area.gameObject.SetActive(true);
-
-                        area.CancelPendingTroopSpawns();
-
-                        if (area.HasPlaced ||
-                            (area.InPlot != null && area.InPlot.Count > 0) ||
-                            (area.Skeletons != null && area.Skeletons.Count > 0))
-                        {
-                            area.ClearInternal(
-                                trackPermanentLoss: false,
-                                triggerTroopRemovalEffects: false,
-                                playClearSFX: false);
-                        }
+                        Core.Scene.Begin(fallbackScene).Load();
+                    }
+                    catch (Exception ex2)
+                    {
+                        Plugin.Log?.LogError($"[PvPMatch] Fallback scene '{fallbackScene}' load also failed: {ex2.Message}");
                     }
                 }
-
-                TrapperTrapsManager.ReleaseMultiplayerEnemyTraps();
-                Wave.MultiplayerEnemyWallsRepresentation?.Clear(false);
-
-                // CRITICAL: Clear dangling attack delegates & reset attack timers on MultiplayerEnemyBase
-                // and MultiplayerEnemyWarlordManager so PlayerBase.Update() never throws NRE during PvE
-                // and never carries stale attack cooldown timestamps into the next Clash.
-                var enemyBase = Wave.MultiplayerEnemyBase;
-                if (enemyBase != null)
-                {
-                    enemyBase._canAttack = null;
-                    enemyBase._attackFunction = null;
-                    enemyBase._autoAttackPosition = null;
-                    enemyBase._getAttackCircleRadius = null;
-                    enemyBase._targetArea = null;
-                    enemyBase._lastAttackTime = 0f;
-                    enemyBase._nextAttackTime = 0f;
-                    enemyBase.TakingDamage = false;
-                    enemyBase.forceAutoAttack = false;
-                }
-
-                var enemyWarlords = Wave.MultiplayerEnemyWarlordManager;
-                if (enemyWarlords != null)
-                {
-                    enemyWarlords.HideBanner();
-                    enemyWarlords._canAttack = null;
-                    enemyWarlords._attackFunction = null;
-                    enemyWarlords._autoAttackPosition = null;
-                    enemyWarlords._getAttackCircleRadius = null;
-                }
-
-                Wave.CurrentMultiplayerEnemySnapshot = null;
-                if (Instance._syntheticOpponentSnapshots != null)
-                {
-                    Instance._syntheticOpponentSnapshots.Clear();
-                    Instance._syntheticOpponentSnapshots.FinalSnapshot = null;
-                }
-
-                Instance.EnsureLocalPlayerCastleInstanceIntact("PostClearMultiplayerBoard");
-            }
-            catch (Exception ex)
-            {
-                Plugin.Log?.LogWarning($"[PvPMatch] ClearMultiplayerBoard warning: {ex.Message}");
             }
         }
 
-        private static void SetMultiplayerBoardVisible(bool visible)
-        {
-            try
-            {
-                if (Wave.Instance == null) return;
-
-                // IMPORTANT: Keep Wave.MultiplayerEnemyBase and KingdomAreaManager.multiplayerEnemyAreas
-                // GameObjects ACTIVE at all times! Toggling SetActive(false) on them breaks PlayerBaseTarget
-                // subscriptions and causes NullReferenceExceptions inside SpawnWave/RefreshMultiplayerMap.
-                // ClearMultiplayerBoard() already wipes all placed enemy entities cleanly during PvE Build years;
-                // we only toggle the purely visual map/life/wall overlays here.
-                if (Wave.MultiplayerMap != null)
-                    Wave.MultiplayerMap.SetActive(visible);
-
-                if (Wave.MultiplayerEnemyLifeVisual != null)
-                    Wave.MultiplayerEnemyLifeVisual.gameObject.SetActive(visible);
-
-                if (Wave.MultiplayerEnemyWallsRepresentation != null)
-                    Wave.MultiplayerEnemyWallsRepresentation.gameObject.SetActive(visible);
-            }
-            catch (Exception ex)
-            {
-                Plugin.Log?.LogWarning($"[PvPMatch] SetMultiplayerBoardVisible({visible}) warning: {ex.Message}");
-            }
-        }
-
-        private void EnforceAutoAttackForClash()
-        {
-            if (!Rules.ForceAutoAttackOnClash) return;
-
-            try
-            {
-                if (!_restorableAutoAttack && Wave.PlayerBase != null)
-                {
-                    _savedPrevAutoAttack = Wave.PlayerBase.forceAutoAttack;
-                    _restorableAutoAttack = true;
-                }
-
-                GameplayManager.SetAutoAttack(true);
-                if (Wave.PlayerBase != null)
-                {
-                    Wave.PlayerBase.forceAutoAttack = true;
-                }
-                if (Wave.MultiplayerEnemyBase != null)
-                {
-                    Wave.MultiplayerEnemyBase.forceAutoAttack = true;
-                }
-                Plugin.Log?.LogInfo("[PvPMatch] Auto-Attack forced ON symmetrically for both castles in PvP Clash.");
-            }
-            catch (Exception ex)
-            {
-                Plugin.Log?.LogWarning($"[PvPMatch] EnforceAutoAttackForClash warning: {ex.Message}");
-            }
-        }
-
-        private void RestoreAutoAttackAfterClash()
-        {
-            if (!_restorableAutoAttack) return;
-            _restorableAutoAttack = false;
-
-            try
-            {
-                if (Wave.PlayerBase != null)
-                {
-                    Wave.PlayerBase.forceAutoAttack = _savedPrevAutoAttack;
-                }
-            }
-            catch
-            {
-                // Ignore if leaving scene
-            }
-        }
-
-        public void OnChangeSpeedViewShown(Core.GameplayUI_ChangeSpeedView speedView, string source)
-        {
-            if (!IsMatchActive || !AutoSlowClashTo1x) return;
-            if (TurnPhase != PvPTurnPhase.ClashInBattle && TurnPhase != PvPTurnPhase.ClashReadyToStart) return;
-
-            ApplyClashAuto1xSpeed(speedView, source);
-        }
-
-        private void ApplyClashAuto1xSpeed(Core.GameplayUI_ChangeSpeedView speedView, string source)
-        {
-            if (!AutoSlowClashTo1x || _appliedClash1xThisWave) return;
-
-            try
-            {
-                speedView ??= GameplayInterface.GameplayUI.ChangeSpeedView;
-                if (speedView == null) return;
-
-                float beforeScale = UnityEngine.Time.timeScale;
-                if (!_hasSavedPreClashSpeed)
-                {
-                    _savedPreClashSpeed = Core.GameplayUI_ChangeSpeedView.FastingForward;
-                    _savedPreferredSpeed = speedView.m_PreferredFastingForward;
-                    _hasSavedPreClashSpeed = true;
-                }
-
-                speedView.SetNormalSpeed();
-                if (UnityEngine.Time.timeScale > 1.01f)
-                {
-                    UnityEngine.Time.timeScale = 1f;
-                }
-
-                _appliedClash1xThisWave = true;
-                Plugin.Log?.LogInfo(
-                    $"[PvPMatch] Clash Auto-1x ({source}): speed -> {Core.GameplayUI_ChangeSpeedView.FastingForward}, " +
-                    $"timeScale {beforeScale:0.00} -> {UnityEngine.Time.timeScale:0.00} " +
-                    $"(saved PvE={_savedPreClashSpeed}, pref={_savedPreferredSpeed}).");
-            }
-            catch (Exception ex)
-            {
-                Plugin.Log?.LogWarning($"[PvPMatch] ApplyClashAuto1xSpeed({source}) warning: {ex.Message}");
-            }
-        }
-
-        private void RestoreSpeedAfterClash()
-        {
-            _appliedClash1xThisWave = false;
-            if (!_hasSavedPreClashSpeed) return;
-            _hasSavedPreClashSpeed = false;
-
-            try
-            {
-                var speedView = GameplayInterface.GameplayUI.ChangeSpeedView;
-                if (speedView != null)
-                {
-                    speedView.m_PreferredFastingForward = _savedPreferredSpeed;
-                    speedView.SetPreferred(_savedPreferredSpeed);
-                    speedView.EnableFastingForward(_savedPreClashSpeed);
-                    Plugin.Log?.LogInfo(
-                        $"[PvPMatch] Clash ended: restored PvE speed -> {_savedPreClashSpeed} " +
-                        $"(pref={_savedPreferredSpeed}, timeScale={UnityEngine.Time.timeScale:0.00}).");
-                }
-            }
-            catch
-            {
-                // Ignore if leaving scene
-            }
-        }
+        // ---- Hearts UI & Round Arbiter ----
 
         private void SyncLocalPlayerLifeUI()
         {
@@ -2222,8 +1082,6 @@ namespace _9_Kings_Mod.Gameplay
                 Plugin.Log?.LogWarning($"[PvPMatch] SyncLocalPlayerLifeUI warning: {ex.Message}");
             }
         }
-
-        // ---- Round Arbiter (Synced Hearts) ----
 
         private static PvPBattleReport BuildLocalClashReport(int waveNumber)
         {
@@ -2378,8 +1236,6 @@ namespace _9_Kings_Mod.Gameplay
 
             UpdateStatusBanner();
 
-            // If we were waiting at the next Clash for this earlier Clash's long battle to finish,
-            // re-check whether the next Clash can launch now!
             if (MatchOutcome == PvPMatchOutcome.None && TurnPhase == PvPTurnPhase.ClashWaitingForOpponent)
             {
                 CheckIfClashSyncComplete();
@@ -2393,7 +1249,7 @@ namespace _9_Kings_Mod.Gameplay
             TurnPhase = PvPTurnPhase.MatchOver;
             MatchOutcome = outcome;
             MatchOverReason = reason ?? string.Empty;
-            _clashToastExpiresUtc = DateTime.MinValue; // Modal takes over from toast
+            _clashToastExpiresUtc = DateTime.MinValue;
 
             Plugin.Log?.LogInfo(
                 $"[PvPMatch] === MATCH OVER: {MatchOutcome} ({MatchOverReason}) | Final: You {LocalHearts} - {OpponentHearts} Opp ===");
@@ -2421,7 +1277,7 @@ namespace _9_Kings_Mod.Gameplay
             }
         }
 
-        // ---- Transport Event Wiring ----
+        // ---- Transport Wiring & Packet Routing ----
 
         private void RebindTransport(IPvPTransport transport)
         {
@@ -2579,8 +1435,6 @@ namespace _9_Kings_Mod.Gameplay
                 return;
             }
 
-            // Always record opponent Ready keyed by wave (even if we are still in an earlier PvE wave!)
-            // so a faster opponent NEVER deadlocks our Clash sync.
             _opponentReadyWaves.Add(readyWave);
             Plugin.Log?.LogInfo($"[PvPMatch] Opponent Ready received ({payload} -> stored for Year {readyWave}).");
             UpdateStatusBanner();
@@ -2640,6 +1494,16 @@ namespace _9_Kings_Mod.Gameplay
             UpdateStatusBanner();
         }
 
+        private GameSnapshot ResolveActiveClashSnapshot()
+        {
+            if (_activeClashSnapshot == null &&
+                _opponentSnapshotsByWave.TryGetValue(CurrentWaveNumber, out var snap))
+            {
+                _activeClashSnapshot = snap;
+            }
+            return _activeClashSnapshot;
+        }
+
         private void CheckIfClashSyncComplete()
         {
             if (!IsMatchActive || TurnPhase != PvPTurnPhase.ClashWaitingForOpponent)
@@ -2663,250 +1527,27 @@ namespace _9_Kings_Mod.Gameplay
                 LatestOpponentSnapshotSummary = SnapshotSerializer.DescribeSnapshot(oppSnap);
                 Plugin.Log?.LogInfo($"[PvPMatch] Both players READY for Year {wave} CLASH! Rebuilding opponent board...");
                 TurnPhase = PvPTurnPhase.ClashReadyToStart;
-                _pendingPrepareClashOnNextUpdate = true;
+                _boardManager.ScheduleClashBoardPreparation();
                 UpdateStatusBanner();
             }
         }
 
-        /// <summary>
-        /// Stage 1 of Clash launch: if any previous opponent entities remain on multiplayerEnemyAreas
-        /// (e.g. Every-Year Duel mode), clear them cleanly and wait for Unity OnDestroy / Wave.DespawnQueue
-        /// to finish draining BEFORE invoking RefreshMultiplayerMap().
-        /// </summary>
-        private void PrepareClashBoardForLaunch()
-        {
-            if (!IsMatchActive || Wave.Instance == null) return;
-
-            try
-            {
-                _pendingClearMultiplayerBoard = false;
-
-                if (_activeClashSnapshot == null &&
-                    _opponentSnapshotsByWave.TryGetValue(CurrentWaveNumber, out var snap))
-                {
-                    _activeClashSnapshot = snap;
-                }
-
-                if (HasAnyPlacedMultiplayerEnemyArea())
-                {
-                    Plugin.Log?.LogInfo("[PvPMatch] Previous enemy plots still present — clearing & draining despawn before Clash rebuild.");
-                    ClearMultiplayerBoard();
-                    Wave.ProcessDespawn();
-                    _waitingForOldBoardDespawn = true;
-                    _oldBoardDespawnClearFrames = 0;
-                    return;
-                }
-
-                BeginMultiplayerMapRebuild();
-            }
-            catch (Exception ex)
-            {
-                Plugin.Log?.LogError($"[PvPMatch] Failed to prepare Clash board: {ex}");
-                LaunchClashCombatNow();
-            }
-        }
-
-        private void PollOldBoardDespawnBeforeRebuild()
-        {
-            if (!IsMatchActive || Wave.Instance == null)
-            {
-                _waitingForOldBoardDespawn = false;
-                return;
-            }
-
-            try
-            {
-                if (Wave.Despawning)
-                {
-                    Wave.ProcessDespawn();
-                    _oldBoardDespawnClearFrames = 0;
-                    return;
-                }
-
-                if (HasAnyPlacedMultiplayerEnemyArea())
-                {
-                    _oldBoardDespawnClearFrames = 0;
-                    return;
-                }
-
-                // Wait 2 clean frames so Unity finishes End-of-Frame OnDestroy() -> Entity.Dispose()
-                // for all old opponent entities before spawning the new Clash board.
-                _oldBoardDespawnClearFrames++;
-                if (_oldBoardDespawnClearFrames < 2)
-                    return;
-
-                _waitingForOldBoardDespawn = false;
-                BeginMultiplayerMapRebuild();
-            }
-            catch (Exception ex)
-            {
-                _waitingForOldBoardDespawn = false;
-                Plugin.Log?.LogError($"[PvPMatch] PollOldBoardDespawnBeforeRebuild failed: {ex}");
-                BeginMultiplayerMapRebuild();
-            }
-        }
-
-        /// <summary>
-        /// Stage 2 of Clash launch: switch wave mode to Clash, trigger RefreshMultiplayerMap(),
-        /// and poll until every expected plot and full troop squad has finished spawning (scales
-        /// dynamically from early 3-plot Year 3 boards up to massive 25-plot / 500+ troop Year 33 boards).
-        /// </summary>
-        private void BeginMultiplayerMapRebuild()
-        {
-            try
-            {
-                ConfigureWaveMode(isClash: true);
-
-                var snap = _activeClashSnapshot;
-                _expectedClashPlots = 0;
-                _expectedTotalTroopQuantity = 0;
-
-                if (snap?.Areas != null)
-                {
-                    for (int i = 0; i < snap.Areas.Count; i++)
-                    {
-                        var a = snap.Areas[i];
-                        if (a != null && !string.IsNullOrEmpty(a.PlacedCardName))
-                        {
-                            _expectedClashPlots++;
-                            if (a.TroopQuantity > 0)
-                                _expectedTotalTroopQuantity += a.TroopQuantity;
-                        }
-                    }
-                }
-
-                if (snap != null)
-                {
-                    if (_syntheticOpponentSnapshots != null)
-                    {
-                        _syntheticOpponentSnapshots.Clear();
-                        _syntheticOpponentSnapshots.Add(snap);
-                        _syntheticOpponentSnapshots.FinalSnapshot = snap;
-                    }
-
-                    // Clear CurrentMultiplayerEnemySnapshot first so Wave.SpawnWave() -> RefreshMultiplayerMap()
-                    // never early-outs thinking the board is already loaded; GetWaveSnapshot / GetBoardSnapshots
-                    // supply the fresh Clash snapshot directly.
-                    Wave.CurrentMultiplayerEnemySnapshot = null;
-                    Plugin.Log?.LogInfo($"[PvPMatch] Calling Wave.SpawnWave() for Clash Year {CurrentWaveNumber} with fresh snapshot...");
-                    Wave.SpawnWave();
-                }
-
-                // Scale readiness timeout dynamically for late-game armies (Year 20-33, 25 plots, 500+ troops)
-                double timeoutSec = Math.Clamp(6.0 + _expectedClashPlots * 0.4 + _expectedTotalTroopQuantity * 0.02, 6.0, 25.0);
-                var now = DateTime.UtcNow;
-                _clashBoardPrepStartedUtc = now;
-                _clashBoardMinWaitUtc = now.AddMilliseconds(250);
-                _clashBoardTimeoutUtc = now.AddSeconds(timeoutSec);
-                _lastPolledEnemyEntities = -1;
-                _stableReadyFrames = 0;
-                _waitingForClashBoardReady = true;
-                UpdateStatusBanner();
-            }
-            catch (Exception ex)
-            {
-                Plugin.Log?.LogError($"[PvPMatch] BeginMultiplayerMapRebuild failed: {ex}");
-                LaunchClashCombatNow();
-            }
-        }
-
-        private void PollClashBoardReadiness()
-        {
-            var now = DateTime.UtcNow;
-            if (now < _clashBoardMinWaitUtc) return;
-
-            int spawnedPlots = 0;
-            int populatedPlots = 0;
-            int troopPlots = 0;
-            int fullTroopPlots = 0;
-            int totalEnemyEntities = 0;
-
-            try
-            {
-                var enemyAreas = KingdomAreaManager.multiplayerEnemyAreas;
-                if (enemyAreas != null)
-                {
-                    for (int i = 0; i < enemyAreas.Length; i++)
-                    {
-                        var area = enemyAreas[i];
-                        if (area == null || !area.HasPlaced) continue;
-                        spawnedPlots++;
-
-                        int inPlot = area.InPlot != null ? area.InPlot.Count : 0;
-                        totalEnemyEntities += inPlot;
-                        if (inPlot > 0)
-                            populatedPlots++;
-
-                        if (area.IsTroop)
-                        {
-                            troopPlots++;
-                            int targetPhys = Math.Max(1, area.TargetPhysicalTroopCount);
-                            if (inPlot >= targetPhys)
-                                fullTroopPlots++;
-                        }
-                    }
-                }
-            }
-            catch
-            {
-                // Keep waiting until timeout if transiently unavailable
-            }
-
-            bool spawningDone = Wave.Data == null ||
-                                (!Wave.Data.SpawningEnemies && Wave.Data.AreasSpawningAllies == 0 && !Wave.Despawning);
-            bool criteriaMet = spawnedPlots >= _expectedClashPlots &&
-                               populatedPlots >= _expectedClashPlots &&
-                               fullTroopPlots >= troopPlots &&
-                               spawningDone;
-
-            if (criteriaMet && totalEnemyEntities == _lastPolledEnemyEntities)
-            {
-                _stableReadyFrames++;
-            }
-            else
-            {
-                _stableReadyFrames = 0;
-            }
-            _lastPolledEnemyEntities = totalEnemyEntities;
-
-            bool boardReady = criteriaMet && _stableReadyFrames >= 2;
-            bool timedOut = now >= _clashBoardTimeoutUtc;
-
-            if (!boardReady && !timedOut)
-                return;
-
-            _waitingForClashBoardReady = false;
-
-            int elapsedMs = (int)(now - _clashBoardPrepStartedUtc).TotalMilliseconds;
-            int waveEnemiesNow = Wave.Enemies != null ? Wave.Enemies.Count : -1;
-            Plugin.Log?.LogInfo(
-                $"[PvPMatch] Opponent Clash board {(boardReady ? "READY" : "TIMEOUT")} in {elapsedMs}ms " +
-                $"(plots={spawnedPlots}/{_expectedClashPlots}, populated={populatedPlots}/{_expectedClashPlots}, " +
-                $"troopSquads={fullTroopPlots}/{troopPlots}, plotEnts={totalEnemyEntities}, Wave.Enemies={waveEnemiesNow}) -> launching combat!");
-
-            LaunchClashCombatNow();
-        }
-
-        /// <summary>
-        /// Stage 2 of Clash launch: opponent grid is rendered, now resume combat.
-        /// </summary>
         private void LaunchClashCombatNow()
         {
             if (!IsMatchActive || Wave.Instance == null) return;
 
             try
             {
-                // Ensure opponent board stays visible & local castle singleton intact right as combat starts
-                EnsureLocalPlayerCastleInstanceIntact("LaunchClashCombat");
-                SetMultiplayerBoardVisible(true);
+                _castleAutoAim.EnsureLocalPlayerCastleInstanceIntact("LaunchClashCombat");
+                ClashBoardManager.SetMultiplayerBoardVisible(true);
 
                 BypassTurnGateOnce = true;
                 TurnPhase = PvPTurnPhase.ClashInBattle;
                 UpdateStatusBanner();
 
-                if (_resumeViaStartBattleButton && GameplayInterface.GameplayUI.PlacingView != null)
+                if (_resumeViaStartBattleButton && GameplayUI.PlacingView != null)
                 {
-                    GameplayInterface.GameplayUI.PlacingView.StartBattle();
+                    GameplayUI.PlacingView.StartBattle();
                 }
                 else
                 {
