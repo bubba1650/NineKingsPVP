@@ -2,6 +2,10 @@
 
 All notable changes to **Nine Kings 1v1 PvP** (`NineKingsPvP`) are documented here.
 
+## [0.1.3] - True Clash Auto-1x Speed Timing Fix
+### Fixed
+- **Clash Auto-1x Speed (`Time.timeScale`):** Moved the 1x speed drop to fire in `GameplayUI_ChangeSpeedView.Show` / `ApplyInitialState` (and `CombatOn` fallback) *after* 9 Kings initializes its speed bar, instead of before `BeginNextWaveFromPlacedCard()` (where `m_PreferredFastingForward` immediately re-applied 3x). Now truly drops `Time.timeScale` to `1.00` for Clashes while still allowing manual speed-up mid-Clash, and restores both `FastingForward` and `m_PreferredFastingForward` cleanly afterward.
+
 ## [0.1.2] - Clash Auto-1x Speed QoL
 ### Added
 - **Clash Auto-1x Speed (Restores Saved PvE Speed):** Automatically drops game speed to **1x** via 9 Kings' native `GameplayUI.ChangeSpeedView` when a PvP Clash launches (still allowing manual speed-up mid-Clash if desired) and snaps right back to your previous PvE speed (`2x`/`3x`/`1x`) as soon as the Clash ends.

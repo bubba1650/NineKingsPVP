@@ -190,6 +190,7 @@ namespace _9_Kings_Mod.Gameplay
         private bool _savedPrevAutoAttack;
         private bool _restorableAutoAttack;
         private bool _hasSavedPreClashSpeed;
+        private bool _appliedClash1xThisWave;
         private Core.GameplayUI_ChangeSpeedView.Speed _savedPreClashSpeed;
         private Core.GameplayUI_ChangeSpeedView.Speed _savedPreferredSpeed;
         private int _startCombatLogCountThisWave;
@@ -495,6 +496,7 @@ namespace _9_Kings_Mod.Gameplay
             _hasEnteredGameplayScene = false;
             _restorableAutoAttack = false;
             _hasSavedPreClashSpeed = false;
+            _appliedClash1xThisWave = false;
             _startCombatLogCountThisWave = 0;
             _startCombatFiredThisWave = false;
             _lastStartCombatAllowed = false;
@@ -1231,6 +1233,7 @@ namespace _9_Kings_Mod.Gameplay
             if (!IsMatchActive) return;
             _restrictShopToSingleCardThisWave = false;
             _activeRestrictedShop = false;
+            _appliedClash1xThisWave = false;
             _startCombatFiredThisWave = false;
             _startCombatLogCountThisWave = 0;
             _blockedDuplicateStartCombatCount = 0;
@@ -1288,6 +1291,12 @@ namespace _9_Kings_Mod.Gameplay
 
             try
             {
+                // Ensure Clash runs at true 1x speed once CombatOn flips true (after ChangeSpeedView initializes)
+                if (!pb._multiplayerEnemyBase)
+                {
+                    ApplyClashAuto1xSpeed(GameplayInterface.GameplayUI.ChangeSpeedView, "CombatOn");
+                }
+
                 // 1. Symmetric 1.5s opening-shot hold on both Castles
                 const float ClashOpeningHoldSeconds = 1.5f;
                 float holdUntil = UnityEngine.Time.time + ClashOpeningHoldSeconds;
@@ -2127,15 +2136,24 @@ namespace _9_Kings_Mod.Gameplay
             }
         }
 
-        private void ApplyClashAuto1xSpeed()
+        public void OnChangeSpeedViewShown(Core.GameplayUI_ChangeSpeedView speedView, string source)
         {
-            if (!AutoSlowClashTo1x) return;
+            if (!IsMatchActive || !AutoSlowClashTo1x) return;
+            if (TurnPhase != PvPTurnPhase.ClashInBattle && TurnPhase != PvPTurnPhase.ClashReadyToStart) return;
+
+            ApplyClashAuto1xSpeed(speedView, source);
+        }
+
+        private void ApplyClashAuto1xSpeed(Core.GameplayUI_ChangeSpeedView speedView, string source)
+        {
+            if (!AutoSlowClashTo1x || _appliedClash1xThisWave) return;
 
             try
             {
-                var speedView = GameplayInterface.GameplayUI.ChangeSpeedView;
+                speedView ??= GameplayInterface.GameplayUI.ChangeSpeedView;
                 if (speedView == null) return;
 
+                float beforeScale = UnityEngine.Time.timeScale;
                 if (!_hasSavedPreClashSpeed)
                 {
                     _savedPreClashSpeed = Core.GameplayUI_ChangeSpeedView.FastingForward;
@@ -2144,19 +2162,26 @@ namespace _9_Kings_Mod.Gameplay
                 }
 
                 speedView.SetNormalSpeed();
-                // Keep the player's underlying preferred speed intact so we don't overwrite their preference
-                speedView.m_PreferredFastingForward = _savedPreferredSpeed;
+                if (UnityEngine.Time.timeScale > 1.01f)
+                {
+                    UnityEngine.Time.timeScale = 1f;
+                }
+
+                _appliedClash1xThisWave = true;
                 Plugin.Log?.LogInfo(
-                    $"[PvPMatch] Clash Auto-1x: set speed to 1x (saved PvE speed={_savedPreClashSpeed}).");
+                    $"[PvPMatch] Clash Auto-1x ({source}): speed -> {Core.GameplayUI_ChangeSpeedView.FastingForward}, " +
+                    $"timeScale {beforeScale:0.00} -> {UnityEngine.Time.timeScale:0.00} " +
+                    $"(saved PvE={_savedPreClashSpeed}, pref={_savedPreferredSpeed}).");
             }
             catch (Exception ex)
             {
-                Plugin.Log?.LogWarning($"[PvPMatch] ApplyClashAuto1xSpeed warning: {ex.Message}");
+                Plugin.Log?.LogWarning($"[PvPMatch] ApplyClashAuto1xSpeed({source}) warning: {ex.Message}");
             }
         }
 
         private void RestoreSpeedAfterClash()
         {
+            _appliedClash1xThisWave = false;
             if (!_hasSavedPreClashSpeed) return;
             _hasSavedPreClashSpeed = false;
 
@@ -2165,10 +2190,12 @@ namespace _9_Kings_Mod.Gameplay
                 var speedView = GameplayInterface.GameplayUI.ChangeSpeedView;
                 if (speedView != null)
                 {
-                    speedView.EnableFastingForward(_savedPreClashSpeed);
                     speedView.m_PreferredFastingForward = _savedPreferredSpeed;
+                    speedView.SetPreferred(_savedPreferredSpeed);
+                    speedView.EnableFastingForward(_savedPreClashSpeed);
                     Plugin.Log?.LogInfo(
-                        $"[PvPMatch] Clash ended: restored PvE speed -> {_savedPreClashSpeed}.");
+                        $"[PvPMatch] Clash ended: restored PvE speed -> {_savedPreClashSpeed} " +
+                        $"(pref={_savedPreferredSpeed}, timeScale={UnityEngine.Time.timeScale:0.00}).");
                 }
             }
             catch
@@ -2872,7 +2899,6 @@ namespace _9_Kings_Mod.Gameplay
                 // Ensure opponent board stays visible & local castle singleton intact right as combat starts
                 EnsureLocalPlayerCastleInstanceIntact("LaunchClashCombat");
                 SetMultiplayerBoardVisible(true);
-                ApplyClashAuto1xSpeed();
 
                 BypassTurnGateOnce = true;
                 TurnPhase = PvPTurnPhase.ClashInBattle;
