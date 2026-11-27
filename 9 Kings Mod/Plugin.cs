@@ -50,6 +50,6 @@ namespace _9_Kings_Mod
     {
         public const string PLUGIN_GUID = "com.bubba1650.ninekings.pvp";
         public const string PLUGIN_NAME = "Nine Kings 1v1 PvP";
-        public const string PLUGIN_VERSION = "0.1.0";
+        public const string PLUGIN_VERSION = "0.1.1";
     }
 }

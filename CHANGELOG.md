@@ -2,6 +2,12 @@
 
 All notable changes to **Nine Kings 1v1 PvP** (`NineKingsPvP`) are documented here.
 
+## [0.1.1] - Post-Playtest Bugfix & Polish
+### Fixed
+- **Leftover PvE Enemies After PvE Defeat:** Explicitly calls 9 Kings' native `Wave.Instance.DespawnWaveEnemies()` + `Wave.ProcessDespawn()` after lost PvE Build waves (and before flipping `IsMultiplayer = true` for upcoming Clash waves), preventing surviving PvE enemies from idling on the battlefield or carrying over into a Clash.
+- **Synced PvE Difficulty Range:** Expanded the `F9` `PvE Diff` selector to dynamically include all core difficulties through **King** (`Peasant → Squire → Knight → Lord → Baron → Count → Duke → Prince → King`) instead of wrapping after `Duke`.
+- **Log Hygiene:** Throttled modded Steam achievement suppression logs to once per wave instead of repeating per unit.
+
 ## [0.1.0] - Initial 2-Player Playtest Build
 ### Added
 - **Steam P2P 1v1 Lobby & Networking:** Host/Join/Invite Friend via Steamworks (`F9` panel), Lobby ID clipboard copy/join, Friend lobby scanner, GZip-compressed chunked reliable P2P packet framing (`48 KB` chunks), ping/handshake, and disconnect handling.

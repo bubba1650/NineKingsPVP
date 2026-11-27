@@ -183,6 +183,10 @@ namespace _9_Kings_Mod.Patches
                 int upcomingWave = Wave.Data.Wave + 1;
                 if (!Wave.Data.IsMultiplayer && ctrl.Rules.IsClashWave(upcomingWave))
                 {
+                    // Ensure any surviving PvE enemies from a lost Build wave are despawned BEFORE
+                    // flipping IsMultiplayer=true (in MP mode SpawnWave skips DespawnWaveEnemies!).
+                    ctrl.FlushLeftoverPvEEnemiesCleanup("PreClashSpawnWave");
+
                     Wave.Data.IsMultiplayer = true;
                     _flippedMultiplayerForSpawn = true;
                     Plugin.Log?.LogInfo(
@@ -906,11 +910,18 @@ namespace _9_Kings_Mod.Patches
         [HarmonyPatch(typeof(Steamworks.Steam), nameof(Steamworks.Steam.UnlockAchievement))]
         private static class BlockModdedAchievementsPatch
         {
+            private static int _lastLoggedWave = -1;
+
             private static bool Prefix()
             {
-                if (PvPMatchController.Instance.IsMatchActive)
+                var ctrl = PvPMatchController.Instance;
+                if (ctrl.IsMatchActive)
                 {
-                    Plugin.Log?.LogInfo("[PvP-Safety] Suppressed Steam achievement unlock during modded 1v1 PvP match.");
+                    if (_lastLoggedWave != ctrl.CurrentWaveNumber)
+                    {
+                        _lastLoggedWave = ctrl.CurrentWaveNumber;
+                        Plugin.Log?.LogInfo($"[PvP-Safety] Suppressed Steam achievement unlock(s) during modded 1v1 PvP Year {ctrl.CurrentWaveNumber}.");
+                    }
                     return false;
                 }
                 return true;

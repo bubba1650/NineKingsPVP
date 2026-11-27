@@ -179,6 +179,7 @@ namespace _9_Kings_Mod.Gameplay
         private int _lastPolledEnemyEntities = -1;
         private int _stableReadyFrames;
         private bool _pendingClearMultiplayerBoard;
+        private bool _pendingDespawnLeftoverPvEEnemies;
         private bool _restrictShopToSingleCardThisWave;
         private bool _activeRestrictedShop;
         private bool _hidShopRerollButton;
@@ -352,7 +353,7 @@ namespace _9_Kings_Mod.Gameplay
 
         private static readonly string[] FallbackDifficultyNames =
         {
-            "Peasant", "Squire", "Knight", "Baron", "Duke", "Prince", "King"
+            "Peasant", "Squire", "Knight", "Lord", "Baron", "Count", "Duke", "Prince", "King"
         };
 
         public void CyclePvEDifficulty()
@@ -364,7 +365,17 @@ namespace _9_Kings_Mod.Gameplay
                 var levels = Difficulty.DifficultySO.Instance?.Levels;
                 if (levels != null && levels.Length > 0)
                 {
-                    maxIndex = Math.Min(levels.Length - 1, 6); // Core difficulties: Peasant .. King
+                    // Allow cycling from Peasant (0) through King (stop before King II..IX endless tiers)
+                    maxIndex = Math.Min(levels.Length - 1, 8);
+                    for (int i = 0; i < levels.Length; i++)
+                    {
+                        var lvl = levels[i];
+                        if (lvl != null && string.Equals(lvl.Name, "Difficulty_King", StringComparison.OrdinalIgnoreCase))
+                        {
+                            maxIndex = i;
+                            break;
+                        }
+                    }
                 }
             }
             catch { }
@@ -470,6 +481,7 @@ namespace _9_Kings_Mod.Gameplay
             _lastPolledEnemyEntities = -1;
             _stableReadyFrames = 0;
             _pendingClearMultiplayerBoard = false;
+            _pendingDespawnLeftoverPvEEnemies = false;
             _restrictShopToSingleCardThisWave = false;
             _activeRestrictedShop = false;
             _hidShopRerollButton = false;
@@ -851,6 +863,7 @@ namespace _9_Kings_Mod.Gameplay
                 if (pveLost)
                 {
                     _restrictShopToSingleCardThisWave = true;
+                    _pendingDespawnLeftoverPvEEnemies = true;
                     ShowClashToast(
                         $"YEAR {completedWave} PvE DEFEAT — 1 CARD ONLY!",
                         $"Lost battle between Clashes — shop locked to 1 random card & no rerolls. (Hearts: You {LocalHearts} - {OpponentHearts})",
@@ -862,6 +875,7 @@ namespace _9_Kings_Mod.Gameplay
                 {
                     _restrictShopToSingleCardThisWave = false;
                     _activeRestrictedShop = false;
+                    _pendingDespawnLeftoverPvEEnemies = false;
                     Plugin.Log?.LogInfo($"[PvPMatch] PvE Build Year {completedWave} finished (Hearts: {LocalHearts} vs {OpponentHearts}).");
                 }
             }
@@ -894,14 +908,46 @@ namespace _9_Kings_Mod.Gameplay
         }
 
         /// <summary>
-        /// Called in Postfix of GameplayUI.CallEndWaveUIs once end-of-wave effects finish.
-        /// Safely clears & hides the previous Clash's opponent board before the next PvE Build wave.
+        /// Called in Postfix of GameplayUI.CallEndWaveUIs once end-of-wave effects finish (BEFORE
+        /// SpawnWave() runs for the next wave).
+        /// 1. Safely clears & hides the previous Clash's opponent board before the next PvE Build wave.
+        /// 2. Safely despawns any surviving PvE enemies left on the battlefield after a lost PvE wave
+        ///    so they never linger idly during the Shop/Build phase or leak into an upcoming Clash!
         /// </summary>
         public void OnAfterCallEndWaveUIs()
         {
             if (!IsMatchActive) return;
 
             FlushDeferredMultiplayerBoardCleanup();
+            FlushLeftoverPvEEnemiesCleanup("PostPvELossEndWaveUIs");
+        }
+
+        public void FlushLeftoverPvEEnemiesCleanup(string context)
+        {
+            if (!IsMatchActive || Wave.Instance == null) return;
+
+            bool shouldDespawn = _pendingDespawnLeftoverPvEEnemies ||
+                                 (context == "PreClashSpawnWave" && Wave.Enemies != null && Wave.Enemies.Count > 0);
+            _pendingDespawnLeftoverPvEEnemies = false;
+
+            if (!shouldDespawn) return;
+
+            try
+            {
+                int enemyCount = Wave.Enemies != null ? Wave.Enemies.Count : 0;
+                int aliveCount = Wave.EnemiesAlive;
+                if (enemyCount > 0 || aliveCount > 0)
+                {
+                    Plugin.Log?.LogInfo(
+                        $"[PvPMatch] Despawning leftover PvE enemies ({context}: Enemies={enemyCount}, Alive={aliveCount}).");
+                    Wave.Instance.DespawnWaveEnemies();
+                    Wave.ProcessDespawn();
+                }
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log?.LogWarning($"[PvPMatch] FlushLeftoverPvEEnemiesCleanup({context}) warning: {ex.Message}");
+            }
         }
 
         public void FlushDeferredMultiplayerBoardCleanup()
@@ -1848,6 +1894,7 @@ namespace _9_Kings_Mod.Gameplay
             _lastPolledEnemyEntities = -1;
             _stableReadyFrames = 0;
             _pendingClearMultiplayerBoard = false;
+            _pendingDespawnLeftoverPvEEnemies = false;
             _restrictShopToSingleCardThisWave = false;
             _activeRestrictedShop = false;
             _hidShopRerollButton = false;
