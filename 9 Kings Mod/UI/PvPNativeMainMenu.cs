@@ -553,28 +553,8 @@ namespace _9_Kings_Mod.UI
             var testRow = PvPUiFactory.CreateHorizontalRow(_advCard.Root.transform, "P2PTests", spacing: 6f);
             _p2pTestRow = testRow.gameObject;
             PvPUiFactory.CreateButton(
-                testRow.transform, _theme, "PingBtn", "Ping",
+                testRow.transform, _theme, "PingBtn", "Ping Opponent",
                 PvPButtonVariant.Secondary, () => { PlayClickSfx(); SteamPvPManager.Instance.SendPing(); },
-                fontSize: 13f, height: 28f);
-            PvPUiFactory.CreateButton(
-                testRow.transform, _theme, "HelloBtn", "Test Chat",
-                PvPButtonVariant.Secondary, () =>
-                {
-                    PlayClickSfx();
-                    var mgr = SteamPvPManager.Instance;
-                    mgr.SendText(PvPPacketType.ChatMessage, $"Hello from {mgr.LocalName}!");
-                },
-                fontSize: 13f, height: 28f);
-            PvPUiFactory.CreateButton(
-                testRow.transform, _theme, "ChunkTestBtn", "100KB Test",
-                PvPButtonVariant.Secondary, () =>
-                {
-                    PlayClickSfx();
-                    byte[] raw = new byte[100 * 1024];
-                    new System.Random(42).NextBytes(raw);
-                    bool sent = SteamPvPManager.Instance.SendPacket(PvPPacketType.KingdomSnapshot, raw, compress: true);
-                    Plugin.Log?.LogInfo($"[PvP] Sent 100KB chunked test packet: {sent}");
-                },
                 fontSize: 13f, height: 28f);
 
             var logInset = PvPUiFactory.CreateFramedPanel(

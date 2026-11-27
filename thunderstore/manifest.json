@@ -2,9 +2,8 @@
   "name": "NineKingsPvP",
   "version_number": "0.2.0",
   "website_url": "https://github.com/bubba1650/NineKingsPVP",
-  "description": "1v1 Live Turn-by-Turn PvP over Steam P2P for 9 Kings! Native Root Menu lobby, Build & Clash or Every-Year Duel, 5 synced Hearts, crimson enemy foot rings, Clash auto-speed, and always-on official server isolation shield.",
+  "description": "1v1 Synchronous PvP over Steam P2P for 9 Kings! Native Root Menu lobby, simultaneous build & live clashes, 5 synced Hearts, crimson enemy foot rings, Clash auto-speed, version checks, and official server isolation shield.",
   "dependencies": [
     "BepInEx-BepInExPack_IL2CPP-6.0.788"
   ]
 }
-
