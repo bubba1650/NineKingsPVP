@@ -48,6 +48,14 @@ By default, `GameDir` points to `%APPDATA%\Thunderstore Mod Manager\DataFolder\9
 ## License
 Released under the [MIT License](LICENSE). Not affiliated with or endorsed by the creators of 9 Kings.
 
+### Branches
+- **`main`** — Public 1v1 Steam P2P release branch (`Release` builds strip the `F10` Solo Test Suite; `Debug` builds include it).
+- **`solo-test`** — Side branch kept in lockstep with `main` where the **`F10` Solo Bot Test Suite** is always enabled (even in `Release` builds) for solo testing without a second player.
+- **Sync `solo-test` with `main` after any change on `main`:**
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File .\scripts\sync-solo-branch.ps1 -Push
+  ```
+
 ### Switching Between Versions (Git)
 - **List tagged versions:** `git tag -l`
 - **Switch to a specific version:** `git checkout v0.1.0`
