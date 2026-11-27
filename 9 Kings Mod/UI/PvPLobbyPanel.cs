@@ -153,16 +153,8 @@ namespace _9_Kings_Mod.UI
             var testRow = PvPUiFactory.CreateHorizontalRow(_advCard.Root.transform, "Tests", spacing: 6f);
             _p2pTestRow = testRow.gameObject;
             PvPUiFactory.CreateButton(
-                testRow.transform, _theme, "PingBtn", "Ping",
+                testRow.transform, _theme, "PingBtn", "Ping Opponent",
                 PvPButtonVariant.Secondary, () => SteamPvPManager.Instance.SendPing(),
-                fontSize: 12f, height: 24f);
-            PvPUiFactory.CreateButton(
-                testRow.transform, _theme, "HelloBtn", "Test Chat",
-                PvPButtonVariant.Secondary, () =>
-                {
-                    var mgr = SteamPvPManager.Instance;
-                    mgr.SendText(PvPPacketType.ChatMessage, $"Hello from {mgr.LocalName}!");
-                },
                 fontSize: 12f, height: 24f);
 
             var logInset = PvPUiFactory.CreateFramedPanel(

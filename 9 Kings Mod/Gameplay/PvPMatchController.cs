@@ -1362,9 +1362,22 @@ namespace _9_Kings_Mod.Gameplay
 
         private void HandlePacketReceived(PvPPacket packet)
         {
+            // Extra defense-in-depth on live Steam P2P: ignore all gameplay packets before version verification
+            if (!PvPTransportHost.IsOverridden && !SteamPvPManager.Instance.IsVersionVerified)
+            {
+                Plugin.Log?.LogWarning($"[PvPMatch] Ignored {packet.Type} from unverified peer.");
+                return;
+            }
+
             switch (packet.Type)
             {
                 case PvPPacketType.MatchConfig:
+                    // Only Guest accepts MatchConfig; Host is strictly authoritative
+                    if (_boundTransport != null && _boundTransport.IsHost)
+                    {
+                        Plugin.Log?.LogWarning("[PvPMatch] Ignored MatchConfig sent by Guest (Host is authoritative).");
+                        return;
+                    }
                     Rules.ApplyFromWire(packet.GetPayloadAsUtf8(), out bool? armed);
                     if (armed.HasValue) IsPvPModeArmed = armed.Value;
                     Plugin.Log?.LogInfo($"[PvPMatch] Synced MatchConfig: {Rules.ModeDisplayName}, Diff={GetSyncedDifficultyDisplayName()}, Seed={Rules.SharedSeed}, Hearts={Rules.StartingHearts}");
@@ -1384,11 +1397,18 @@ namespace _9_Kings_Mod.Gameplay
                     break;
 
                 case PvPPacketType.BattleResult:
-                    if (PvPBattleReport.TryParse(packet.GetPayloadAsUtf8(), out var oppReport))
+                    if (!IsMatchActive) return;
+                    if (PvPBattleReport.TryParse(packet.GetPayloadAsUtf8(), out var oppReport) &&
+                        oppReport.Wave >= 1 && oppReport.Wave <= 999 &&
+                        oppReport.DurationSeconds >= 0f && oppReport.DurationSeconds <= 3600f)
                     {
                         _opponentClashReportsByWave[oppReport.Wave] = oppReport;
                         Plugin.Log?.LogInfo($"[PvPMatch] Received opponent Clash result: {oppReport.Serialize()}");
                         TryResolveClashArbiterForWave(oppReport.Wave);
+                    }
+                    else
+                    {
+                        Plugin.Log?.LogWarning("[PvPMatch] Dropped malformed or out-of-range BattleResult packet.");
                     }
                     break;
 
@@ -1398,23 +1418,32 @@ namespace _9_Kings_Mod.Gameplay
                         string oppName = !string.IsNullOrEmpty(_boundTransport?.OpponentName)
                             ? _boundTransport.OpponentName
                             : "Opponent";
-                        Plugin.Log?.LogInfo($"[PvPMatch] Opponent forfeited ({packet.GetPayloadAsUtf8()}) -> awarding Victory!");
+                        Plugin.Log?.LogInfo("[PvPMatch] Opponent forfeited -> awarding Victory!");
                         OpponentHearts = 0;
                         TriggerMatchOver(PvPMatchOutcome.Victory, $"{oppName} forfeited the match!");
                     }
                     break;
 
                 case PvPPacketType.RematchReady:
-                    OpponentWantsRematch = true;
-                    Plugin.Log?.LogInfo("[PvPMatch] Opponent requested a Rematch!");
-                    UpdateStatusBanner();
+                    if (IsMatchActive && TurnPhase == PvPTurnPhase.MatchOver)
+                    {
+                        OpponentWantsRematch = true;
+                        Plugin.Log?.LogInfo("[PvPMatch] Opponent requested a Rematch!");
+                        UpdateStatusBanner();
+                    }
                     break;
             }
         }
 
         private void HandleOpponentKingSelected(string kingName)
         {
-            if (string.IsNullOrEmpty(kingName)) return;
+            if (string.IsNullOrWhiteSpace(kingName)) return;
+            kingName = kingName.Trim();
+            if (kingName.Length > 64)
+            {
+                Plugin.Log?.LogWarning("[PvPMatch] Dropped oversized KingSelected packet.");
+                return;
+            }
 
             if (!IsMatchActive || TurnPhase == PvPTurnPhase.MatchOver || _syntheticOpponentRun == null)
             {
@@ -1434,49 +1463,65 @@ namespace _9_Kings_Mod.Gameplay
             }
         }
 
-        private static int ParseWaveFromPayload(string payload, int fallbackWave)
+        private static bool TryParseValidWaveFromPayload(string payload, out int wave)
         {
-            if (!string.IsNullOrWhiteSpace(payload))
+            wave = 0;
+            if (string.IsNullOrWhiteSpace(payload) || payload.Length > 128) return false;
+
+            foreach (string part in payload.Split('|'))
             {
-                foreach (string part in payload.Split('|'))
+                int eq = part.IndexOf('=');
+                if (eq <= 0) continue;
+                string key = part.Substring(0, eq).Trim();
+                string val = part.Substring(eq + 1).Trim();
+                if (string.Equals(key, "wave", StringComparison.OrdinalIgnoreCase) &&
+                    int.TryParse(val, out int parsed) && parsed >= 1 && parsed <= 999)
                 {
-                    int eq = part.IndexOf('=');
-                    if (eq <= 0) continue;
-                    string key = part.Substring(0, eq).Trim();
-                    string val = part.Substring(eq + 1).Trim();
-                    if (string.Equals(key, "wave", StringComparison.OrdinalIgnoreCase) &&
-                        int.TryParse(val, out int parsed) && parsed > 0)
-                    {
-                        return parsed;
-                    }
+                    wave = parsed;
+                    return true;
                 }
             }
-            return Math.Max(1, fallbackWave);
+            return false;
         }
 
         private void HandleOpponentReadyPacket(string payload)
         {
-            int readyWave = ParseWaveFromPayload(payload, CurrentWaveNumber);
+            if (!TryParseValidWaveFromPayload(payload, out int readyWave))
+            {
+                Plugin.Log?.LogWarning("[PvPMatch] Dropped malformed or out-of-range ReadyState packet.");
+                return;
+            }
 
             if (!IsMatchActive || TurnPhase == PvPTurnPhase.MatchOver)
             {
-                if (IsPvPModeArmed)
+                if (IsPvPModeArmed && _pendingPreMatchReadyWaves.Count < 8)
                 {
                     _pendingPreMatchReadyWaves.Add(readyWave);
-                    Plugin.Log?.LogInfo($"[PvPMatch] Buffered pre-match Opponent Ready ({payload} -> Year {readyWave}).");
+                    Plugin.Log?.LogInfo($"[PvPMatch] Buffered pre-match Opponent Ready (Year {readyWave}).");
                 }
                 return;
             }
 
             _opponentReadyWaves.Add(readyWave);
-            Plugin.Log?.LogInfo($"[PvPMatch] Opponent Ready received ({payload} -> stored for Year {readyWave}).");
+            Plugin.Log?.LogInfo($"[PvPMatch] Opponent Ready received (Year {readyWave}).");
             UpdateStatusBanner();
             CheckIfClashSyncComplete();
         }
 
         private void HandleOpponentSnapshotPacket(string json)
         {
-            if (string.IsNullOrWhiteSpace(json)) return;
+            if (string.IsNullOrWhiteSpace(json) || json.Length > PvPPacketCodec.MaxDecompressedPayloadBytes)
+            {
+                Plugin.Log?.LogWarning("[PvPMatch] Dropped empty or oversized opponent snapshot packet.");
+                return;
+            }
+
+            // Always validate snapshot structure BEFORE buffering (even for pre-match packets!)
+            if (!SnapshotSerializer.TryDeserializeAndValidate(json, out var snapshot, out string error))
+            {
+                Plugin.Log?.LogWarning($"[PvPMatch] Rejected invalid opponent snapshot: {error}");
+                return;
+            }
 
             if (!IsMatchActive || TurnPhase == PvPTurnPhase.MatchOver)
             {
@@ -1485,14 +1530,8 @@ namespace _9_Kings_Mod.Gameplay
                     if (_pendingPreMatchSnapshotJsons.Count >= 4)
                         _pendingPreMatchSnapshotJsons.RemoveAt(0);
                     _pendingPreMatchSnapshotJsons.Add(json);
-                    Plugin.Log?.LogInfo($"[PvPMatch] Buffered pre-match opponent snapshot ({json.Length} chars; queued={_pendingPreMatchSnapshotJsons.Count}).");
+                    Plugin.Log?.LogInfo($"[PvPMatch] Buffered validated pre-match opponent snapshot ({json.Length} chars; queued={_pendingPreMatchSnapshotJsons.Count}).");
                 }
-                return;
-            }
-
-            if (!SnapshotSerializer.TryDeserializeAndValidate(json, out var snapshot, out string error))
-            {
-                Plugin.Log?.LogError($"[PvPMatch] Invalid opponent snapshot received: {error}");
                 return;
             }
 

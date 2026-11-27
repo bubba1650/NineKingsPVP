@@ -334,8 +334,17 @@ namespace _9_Kings_Mod.Networking
                 processedThisFrame++;
                 if (msgSize == 0) break;
 
+                if (msgSize > PvPPacketCodec.MaxWireFrameBytes)
+                {
+                    // Drain and discard oversized frame without growing _recvBuffer unboundedly
+                    byte[] discard = new byte[Math.Min(msgSize, 65536U)];
+                    SteamNative.ReadP2PPacket(discard, out _, out ulong badSender, P2PChannel);
+                    AddLog($"Dropped oversized P2P frame ({msgSize} bytes) from {badSender}.");
+                    continue;
+                }
+
                 if (_recvBuffer.Length < msgSize)
-                    _recvBuffer = new byte[Math.Max(msgSize, (uint)_recvBuffer.Length * 2)];
+                    _recvBuffer = new byte[Math.Min(PvPPacketCodec.MaxWireFrameBytes, (int)Math.Max(msgSize, (uint)_recvBuffer.Length * 2))];
 
                 if (!SteamNative.ReadP2PPacket(_recvBuffer, out uint bytesRead, out ulong senderId, P2PChannel))
                     break;
@@ -355,6 +364,19 @@ namespace _9_Kings_Mod.Networking
 
         private void HandleCompletedPacket(PvPPacket packet)
         {
+            // Strict pre-verification gate: reject all gameplay/chat packets until Handshake verifies mod GUID + version
+            bool isPreAuthAllowed =
+                packet.Type == PvPPacketType.Handshake ||
+                packet.Type == PvPPacketType.Ping ||
+                packet.Type == PvPPacketType.Pong ||
+                packet.Type == PvPPacketType.Disconnect;
+
+            if (!isPreAuthAllowed && !IsVersionVerified)
+            {
+                AddLog($"Dropped unverified {packet.Type} packet before version handshake completed.");
+                return;
+            }
+
             switch (packet.Type)
             {
                 case PvPPacketType.Ping:
@@ -372,10 +394,12 @@ namespace _9_Kings_Mod.Networking
 
                 case PvPPacketType.Handshake:
                     HandleHandshakeVerification(packet.GetPayloadAsUtf8());
-                    break;
+                    return; // Handshake is handled internally; don't forward unverified handshake payloads
 
                 case PvPPacketType.ChatMessage:
-                    AddLog($"[Opponent] {packet.GetPayloadAsUtf8()}");
+                    string chat = packet.GetPayloadAsUtf8().Replace('\r', ' ').Replace('\n', ' ');
+                    if (chat.Length > 200) chat = chat.Substring(0, 200);
+                    AddLog($"[Opponent] {chat}");
                     break;
 
                 case PvPPacketType.KingdomSnapshot:
@@ -570,6 +594,9 @@ namespace _9_Kings_Mod.Networking
             _handshakeSentUtc = DateTime.MinValue;
             LastRejectReason = string.Empty;
             AddLog($"Verified {OpponentName} on Nine Kings 1v1 PvP v{remoteVersion}!");
+
+            // Notify listeners cleanly now that the peer is verified (e.g. Host pushes MatchConfig)
+            OnOpponentJoined?.Invoke(OpponentSteamId, OpponentName);
         }
 
         private void RejectAndLeaveLobby(string reason)
@@ -644,11 +671,9 @@ namespace _9_Kings_Mod.Networking
             SteamNative.AcceptP2PSessionWithUser(opponentId);
             SetState(PvPConnectionState.Connected);
 
-            AddLog($"Connected to opponent: {OpponentName} ({OpponentSteamId})");
+            AddLog($"Connected to opponent: {OpponentName} ({OpponentSteamId}) - verifying version...");
             SendHandshake();
             SendPing();
-
-            OnOpponentJoined?.Invoke(OpponentSteamId, OpponentName);
         }
 
         private void HandleOpponentRemoved(ulong opponentId)

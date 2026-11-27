@@ -68,6 +68,9 @@ namespace _9_Kings_Mod.Networking
 
         // Keep individual Steam P2P chunks well under 64 KB for smooth reliable delivery
         public const int MaxChunkPayloadBytes = 48 * 1024;
+        public const int MaxWireFrameBytes = HeaderSize + MaxChunkPayloadBytes;
+        public const int MaxChunksPerPacket = 16;                  // 768 KB max wire size
+        public const int MaxDecompressedPayloadBytes = 512 * 1024; // 512 KB GZip bomb cap (snapshots are ~25 KB)
 
         public static List<byte[]> Encode(PvPPacketType type, uint sequenceId, byte[] payload, bool compress = false)
         {
@@ -137,14 +140,19 @@ namespace _9_Kings_Mod.Networking
             if (frame[0] != Magic0 || frame[1] != Magic1) return false;
             if (frame[2] != ProtocolVersion) return false;
 
-            type = (PvPPacketType)frame[3];
+            byte rawType = frame[3];
+            if (rawType < (byte)PvPPacketType.Ping || rawType > (byte)PvPPacketType.RematchReady)
+                return false;
+
+            type = (PvPPacketType)rawType;
             flags = (PvPPacketFlags)frame[4];
             chunkIndex = ReadUInt16(frame, 6);
             totalChunks = ReadUInt16(frame, 8);
             sequenceId = ReadUInt32(frame, 10);
             payloadLength = ReadUInt16(frame, 14);
 
-            if (totalChunks == 0 || chunkIndex >= totalChunks) return false;
+            if (totalChunks == 0 || totalChunks > MaxChunksPerPacket || chunkIndex >= totalChunks) return false;
+            if (payloadLength > MaxChunkPayloadBytes) return false;
             if (HeaderSize + payloadLength > frameLength) return false;
             return true;
         }
@@ -159,13 +167,45 @@ namespace _9_Kings_Mod.Networking
             return ms.ToArray();
         }
 
-        public static byte[] GZipDecompress(byte[] input)
+        public static bool TryGZipDecompress(byte[] input, out byte[] output)
         {
-            using var src = new MemoryStream(input);
-            using var gzip = new GZipStream(src, CompressionMode.Decompress);
-            using var dst = new MemoryStream();
-            gzip.CopyTo(dst);
-            return dst.ToArray();
+            output = null;
+            if (input == null || input.Length == 0)
+            {
+                output = Array.Empty<byte>();
+                return true;
+            }
+
+            try
+            {
+                using var src = new MemoryStream(input);
+                using var gzip = new GZipStream(src, CompressionMode.Decompress);
+                using var dst = new MemoryStream();
+                byte[] buf = new byte[8192];
+                int totalRead = 0;
+
+                while (true)
+                {
+                    int read = gzip.Read(buf, 0, buf.Length);
+                    if (read <= 0) break;
+
+                    totalRead += read;
+                    if (totalRead > MaxDecompressedPayloadBytes)
+                    {
+                        Plugin.Log?.LogWarning($"[PvP] Dropped oversized compressed packet (> {MaxDecompressedPayloadBytes} bytes).");
+                        return false;
+                    }
+                    dst.Write(buf, 0, read);
+                }
+
+                output = dst.ToArray();
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log?.LogWarning($"[PvP] Dropped corrupt GZip packet: {ex.Message}");
+                return false;
+            }
         }
 
         private static void WriteUInt16(byte[] buf, int offset, ushort val)
@@ -204,6 +244,8 @@ namespace _9_Kings_Mod.Networking
             public DateTime CreatedUtc;
         }
 
+        private const int MaxPendingMessages = 16;
+
         private readonly Dictionary<(ulong Sender, uint SequenceId), PendingMessage> _pending = new();
 
         public bool TryAcceptFrame(ulong senderSteamId, byte[] frame, int frameLength, out PvPPacket completedPacket)
@@ -230,9 +272,16 @@ namespace _9_Kings_Mod.Networking
                 if (payloadLen > 0)
                     Buffer.BlockCopy(frame, PvPPacketCodec.HeaderSize, raw, 0, payloadLen);
 
-                byte[] finalPayload = (flags & PvPPacketFlags.GZipCompressed) != 0
-                    ? PvPPacketCodec.GZipDecompress(raw)
-                    : raw;
+                byte[] finalPayload;
+                if ((flags & PvPPacketFlags.GZipCompressed) != 0)
+                {
+                    if (!PvPPacketCodec.TryGZipDecompress(raw, out finalPayload))
+                        return false;
+                }
+                else
+                {
+                    finalPayload = raw;
+                }
 
                 completedPacket = new PvPPacket(type, sequenceId, finalPayload);
                 return true;
@@ -241,6 +290,16 @@ namespace _9_Kings_Mod.Networking
             var key = (senderSteamId, sequenceId);
             if (!_pending.TryGetValue(key, out var msg))
             {
+                if (_pending.Count >= MaxPendingMessages)
+                {
+                    PruneStale(TimeSpan.FromSeconds(10));
+                    if (_pending.Count >= MaxPendingMessages)
+                    {
+                        Plugin.Log?.LogWarning($"[PvP] Dropped chunked packet seq={sequenceId}: pending reassembly buffer full.");
+                        return false;
+                    }
+                }
+
                 msg = new PendingMessage
                 {
                     Type = type,
@@ -253,7 +312,7 @@ namespace _9_Kings_Mod.Networking
                 _pending[key] = msg;
             }
 
-            if (msg.Chunks.Length != totalChunks)
+            if (msg.Chunks.Length != totalChunks || msg.Type != type || msg.Flags != flags)
                 return false;
 
             if (msg.Chunks[chunkIndex] == null)
@@ -274,6 +333,12 @@ namespace _9_Kings_Mod.Networking
             for (int i = 0; i < msg.Chunks.Length; i++)
                 totalSize += msg.Chunks[i].Length;
 
+            if (totalSize > PvPPacketCodec.MaxDecompressedPayloadBytes)
+            {
+                Plugin.Log?.LogWarning($"[PvP] Dropped oversized multi-chunk packet ({totalSize} bytes).");
+                return false;
+            }
+
             byte[] combined = new byte[totalSize];
             int writePos = 0;
             for (int i = 0; i < msg.Chunks.Length; i++)
@@ -282,9 +347,16 @@ namespace _9_Kings_Mod.Networking
                 writePos += msg.Chunks[i].Length;
             }
 
-            byte[] payload = (msg.Flags & PvPPacketFlags.GZipCompressed) != 0
-                ? PvPPacketCodec.GZipDecompress(combined)
-                : combined;
+            byte[] payload;
+            if ((msg.Flags & PvPPacketFlags.GZipCompressed) != 0)
+            {
+                if (!PvPPacketCodec.TryGZipDecompress(combined, out payload))
+                    return false;
+            }
+            else
+            {
+                payload = combined;
+            }
 
             completedPacket = new PvPPacket(msg.Type, msg.SequenceId, payload);
             return true;
