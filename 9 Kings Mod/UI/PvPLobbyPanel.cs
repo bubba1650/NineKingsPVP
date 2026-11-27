@@ -179,9 +179,9 @@ namespace _9_Kings_Mod.UI
                 }
 
                 if (ui.DrawButton(new Rect(innerX, y, innerW, 22f),
-                    match.AutoSlowClashTo1x ? "Clash Auto-1x Speed: ON (local)" : "Clash Auto-1x Speed: OFF (local)"))
+                    $"Clash Auto-Speed: {match.ClashAutoSpeedLabel} (local)"))
                 {
-                    match.AutoSlowClashTo1x = !match.AutoSlowClashTo1x;
+                    match.CycleClashAutoSpeedMode();
                 }
                 y += 26f;
 
@@ -242,3 +242,4 @@ namespace _9_Kings_Mod.UI
         }
     }
 }
+
