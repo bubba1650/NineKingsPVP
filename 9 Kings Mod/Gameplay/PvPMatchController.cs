@@ -424,9 +424,14 @@ namespace _9_Kings_Mod.Gameplay
 
         public bool ShouldInterceptNewGame()
         {
-            return IsPvPModeArmed &&
-                   _boundTransport != null &&
-                   _boundTransport.State == PvPConnectionState.Connected;
+            if (!IsPvPModeArmed || _boundTransport == null || _boundTransport.State != PvPConnectionState.Connected)
+                return false;
+
+            // On live Steam P2P, require mod GUID + version handshake verification before launching a 1v1 match
+            if (!PvPTransportHost.IsOverridden && !SteamPvPManager.Instance.IsVersionVerified)
+                return false;
+
+            return true;
         }
 
         public void PrepareSyntheticMultiplayerSession(string localPlayerKingName)
@@ -783,8 +788,8 @@ namespace _9_Kings_Mod.Gameplay
                     _shopPenalty.ArmSingleCardRestriction();
                     _boardManager.MarkLeftoverPvEEnemiesForDespawn();
                     ShowClashToast(
-                        $"YEAR {completedWave} PvE DEFEAT — 1 CARD ONLY!",
-                        $"Lost battle between Clashes — shop locked to 1 random card & no rerolls. (Hearts: You {LocalHearts} - {OpponentHearts})",
+                        $"YEAR {completedWave} PvE DEFEAT - 1 CARD ONLY",
+                        $"Shop locked to 1 random card & no rerolls. (Hearts: You {LocalHearts} - {OpponentHearts})",
                         -1,
                         5.5);
                     Plugin.Log?.LogInfo($"[PvPMatch] PvE Build Year {completedWave} LOST — shop restricted to 1 random card, no rerolls (Hearts: {LocalHearts} vs {OpponentHearts}).");
@@ -881,6 +886,15 @@ namespace _9_Kings_Mod.Gameplay
         public void LogBaseTargetExposed(PlayerBase playerBase) =>
             _combatGuards.LogBaseTargetExposed(IsMatchActive, CurrentWaveNumber, playerBase);
 
+        public bool IsClashHighlightPhase =>
+            IsMatchActive && (TurnPhase == PvPTurnPhase.ClashReadyToStart || TurnPhase == PvPTurnPhase.ClashInBattle);
+
+        public void OnClashTroopStarted(Troop troop)
+        {
+            if (IsClashHighlightPhase)
+                _boardManager.ApplyEnemyHighlightToTroop(troop);
+        }
+
         public void OnPlayerBaseCombatOnChanged(PlayerBase pb, bool combatOn)
         {
             if (!IsMatchActive || pb == null) return;
@@ -889,6 +903,7 @@ namespace _9_Kings_Mod.Gameplay
             if (combatOn && isClashPhase && !pb._multiplayerEnemyBase)
             {
                 _controlOverrides.ApplyClashAuto1xSpeed(GameplayUI.ChangeSpeedView, "CombatOn");
+                _boardManager.HighlightActiveClashEnemies();
             }
 
             _castleAutoAim.OnPlayerBaseCombatOnChanged(pb, combatOn, isClashPhase);
@@ -1264,6 +1279,22 @@ namespace _9_Kings_Mod.Gameplay
         {
             try
             {
+                var endUi = GameplayUI.EndUI;
+                if (endUi != null)
+                {
+                    if (outcome == PvPMatchOutcome.Victory && endUi.confettiParticles != null)
+                        endUi.confettiParticles.Play();
+
+                    UnityEngine.AudioClip endClip = outcome == PvPMatchOutcome.Defeat
+                        ? endUi.loseSFX
+                        : endUi.winSFX;
+                    if (endClip != null)
+                    {
+                        Core.Audio.Play(Core.Audio.UI(endClip));
+                        return;
+                    }
+                }
+
                 if (Wave.Instance == null) return;
                 UnityEngine.AudioClip clip = outcome == PvPMatchOutcome.Defeat
                     ? Wave.WaveLoseSFX
@@ -1569,52 +1600,45 @@ namespace _9_Kings_Mod.Gameplay
                 ? _boundTransport.OpponentName
                 : "Opponent";
 
-            string seedLabel = Rules.UseSharedSeed ? $"Seed {Rules.SharedSeed}" : "Indep. Seeds";
-
             if (!IsMatchActive)
             {
-                StatusBanner = IsPvPModeArmed
-                    ? $"1v1 {Rules.ModeDisplayName} | Diff: {GetSyncedDifficultyDisplayName()} | {seedLabel} | {Rules.StartingHearts} HP | Pick King & Play"
-                    : string.Empty;
+                StatusBanner = string.Empty;
                 return;
             }
 
             string hearts = $"Hearts {LocalHearts}-{OpponentHearts}";
-            string clashNote = !string.IsNullOrEmpty(LastClashSummary) ? $" | {LastClashSummary}" : string.Empty;
-            string overtimePrefix = CurrentWaveNumber >= 33 ? "OVERTIME " : string.Empty;
+            string overtimePrefix = CurrentWaveNumber >= 33 ? "OT " : string.Empty;
 
             switch (TurnPhase)
             {
                 case PvPTurnPhase.MatchOver:
-                    StatusBanner = $"1v1 MATCH OVER: {MatchOutcome}! Final {hearts} ({ClashesCompleted} Clashes) | {MatchOverReason}";
+                    StatusBanner = $"1v1 {MatchOutcome.ToString().ToUpperInvariant()}  |  {LocalHearts}-{OpponentHearts}";
                     break;
 
                 case PvPTurnPhase.PvEBuilding:
                 case PvPTurnPhase.PvEInBattle:
                     int nextClash = Rules.GetNextClashWave(CurrentWaveNumber);
-                    string yearTag = nextClash == CurrentWaveNumber
-                        ? $"{overtimePrefix}Year {CurrentWaveNumber} CLASH NEXT!"
-                        : $"{overtimePrefix}Year {CurrentWaveNumber} PvE Build (Clash Y{nextClash})";
-                    StatusBanner = $"1v1 | {yearTag} | {hearts} | {seedLabel}{clashNote}";
+                    string clashTag = nextClash == CurrentWaveNumber
+                        ? "CLASH NEXT!"
+                        : $"Clash Y{nextClash}";
+                    StatusBanner = $"{overtimePrefix}{hearts}  |  {clashTag}";
                     break;
 
                 case PvPTurnPhase.ClashWaitingForOpponent:
                     if (HasUnresolvedEarlierClash(CurrentWaveNumber, out int prevClash))
                     {
-                        StatusBanner = $"{overtimePrefix}CLASH YEAR {CurrentWaveNumber} | {hearts} | Waiting for {oppName}'s Year {prevClash} Clash battle to finish...";
+                        StatusBanner = $"{overtimePrefix}Y{CurrentWaveNumber} Clash  |  Waiting ({oppName} Y{prevClash})";
                     }
                     else
                     {
-                        string oppReadyText = OpponentReady ? "Ready" : "Building...";
-                        string snapText = HasOpponentSnapshotForTurn ? "Snap OK" : "Waiting Snap...";
-                        StatusBanner = $"{overtimePrefix}CLASH YEAR {CurrentWaveNumber} SYNC | {hearts} | You: Ready | {oppName}: {oppReadyText} ({snapText})";
+                        string oppStatus = OpponentReady ? "Syncing..." : "Building...";
+                        StatusBanner = $"{overtimePrefix}Y{CurrentWaveNumber} Clash  |  {oppName}: {oppStatus}";
                     }
                     break;
 
                 case PvPTurnPhase.ClashReadyToStart:
                 case PvPTurnPhase.ClashInBattle:
-                    string autoStr = Rules.ForceAutoAttackOnClash ? " [AUTO-ATK]" : "";
-                    StatusBanner = $"{overtimePrefix}CLASH YEAR {CurrentWaveNumber} vs {oppName}{autoStr} | {hearts} | {LatestOpponentSnapshotSummary}";
+                    StatusBanner = $"{overtimePrefix}Y{CurrentWaveNumber} vs {oppName}  |  {hearts}";
                     break;
             }
         }

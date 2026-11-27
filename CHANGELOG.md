@@ -2,6 +2,19 @@
 
 All notable changes to **Nine Kings 1v1 PvP** (`NineKingsPvP`) are documented here.
 
+## [0.2.0] - Public Beta: Native Royal UI, Enemy Highlighting & Version Verification
+### Added
+- **Native Root Main Menu Integration (`1v1 PvP`):** Adds a native `1v1 PvP` menu button directly onto 9 Kings' Root Main Menu (right below `Play`), opening a clean **Royal Obsidian & Gold** uGUI lobby & match setup screen using 9 Kings' native `TauSans Outlined Bold` font, pixel-art 9-slice frames, and native menu SFX — with 1-click **`Start 1v1`** directly into King Selection.
+- **Strict Mod GUID & Version Verification:** Enforces matching `com.bubba1650.ninekings.pvp` mod GUID and exact plugin version across Steam Lobby metadata, P2P Handshake, and a 10-second verification timeout, displaying a clear mismatch alert banner and preventing desynced matches.
+- **Clash Enemy Highlighting:** Attaches crisp hollow pixel-art crimson foot rings beneath opponent troops (including mid-battle summons) during 1v1 Clashes so armies stand out cleanly in mirror matchups without distorting unit pixel art.
+- **Clash Auto-Speed Options (`Auto 1x` / `Auto 2x` / `Manual`):** Syncs native 9 Kings `SpeedControlButton` selection visuals during Clashes and restores your saved PvE speed afterward.
+- **Native Match Over Fanfare & Confetti:** Plays 9 Kings' native `GameplayUI.EndUI` Victory confetti + win/lose SFX alongside the Royal Match Over & Rematch modal.
+
+### Changed
+- **Unobstructed Gameplay Layout:** No floating UI or corner pill appears on the Main Menu or King Selection; in-match, the compact 1v1 HUD bar and docked `[F9]` quick drawer sit cleanly in the top gap between the Gold display and the Match Timeline, with Clash Toasts positioned below the timeline.
+- **Plain-English Settings & Collapsible Advanced Drawer:** Simplified settings labels (`Clash`, `Difficulty`, `Tiebreaker`, `Shop Seed`, `Clash Speed`) and tucked P2P diagnostics/event logs under `> Advanced`.
+- **Modular Codebase & Clean Public `main` Branch:** Refactored `Gameplay/`, `Patches/`, and `UI/` into focused subsystems, and moved the `F10` Solo Bot Test Suite exclusively to the `solo-test` branch so `main` contains public release source only.
+
 ## [0.1.3] - True Clash Auto-1x Speed Timing Fix
 ### Fixed
 - **Clash Auto-1x Speed (`Time.timeScale`):** Moved the 1x speed drop to fire in `GameplayUI_ChangeSpeedView.Show` / `ApplyInitialState` (and `CombatOn` fallback) *after* 9 Kings initializes its speed bar, instead of before `BeginNextWaveFromPlacedCard()` (where `m_PreferredFastingForward` immediately re-applied 3x). Now truly drops `Time.timeScale` to `1.00` for Clashes while still allowing manual speed-up mid-Clash, and restores both `FastingForward` and `m_PreferredFastingForward` cleanly afterward.

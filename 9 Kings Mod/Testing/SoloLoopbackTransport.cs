@@ -89,8 +89,8 @@ namespace _9_Kings_Mod.Testing
 
             OnOpponentJoined?.Invoke(Config.BotSteamId, Config.BotName);
 
-            // Mirror SteamPvPManager's real connection sequence: Handshake + Ping
-            SendText(PvPPacketType.Handshake, $"{MyPluginInfo.PLUGIN_VERSION}|{LocalName}");
+            // Mirror SteamPvPManager's real connection sequence: Mod GUID + Version Handshake + Ping
+            SendText(PvPPacketType.Handshake, $"{MyPluginInfo.PLUGIN_GUID}|{MyPluginInfo.PLUGIN_VERSION}|{LocalName}");
             SendPing();
         }
 

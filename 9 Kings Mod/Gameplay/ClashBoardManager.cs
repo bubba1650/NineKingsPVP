@@ -1,8 +1,10 @@
 using System;
 using Core;
+using Core.Entities;
 using Core.Kingdoms;
 using Gameplay;
 using MultiplayerSystems;
+using UnityEngine;
 
 namespace _9_Kings_Mod.Gameplay
 {
@@ -31,6 +33,13 @@ namespace _9_Kings_Mod.Gameplay
         private int _stableReadyFrames;
         private bool _pendingClearMultiplayerBoard;
         private bool _pendingDespawnLeftoverPvEEnemies;
+
+        // Crisp hollow pixel-art crimson foot ring under opponent troops during 1v1 PvP Clashes
+        private const string FootRingChildName = "PvPEnemyFootRing";
+        private Sprite _enemyFootRingSprite;
+        private bool _loggedRingSampleOnce;
+
+        public bool EnemyHighlightEnabled { get; set; } = true;
 
         public ClashBoardManager(
             ClashCastleAutoAim castleAutoAim,
@@ -559,7 +568,200 @@ namespace _9_Kings_Mod.Gameplay
                 $"(plots={spawnedPlots}/{_expectedClashPlots}, populated={populatedPlots}/{_expectedClashPlots}, " +
                 $"troopSquads={fullTroopPlots}/{troopPlots}, plotEnts={totalEnemyEntities}, Wave.Enemies={waveEnemiesNow}) -> launching combat!");
 
+            HighlightActiveClashEnemies();
             onBoardReadyToLaunch?.Invoke();
+        }
+
+        /// <summary>
+        /// Attaches a crisp, subtle hollow crimson pixel-art foot ring beneath all currently spawned
+        /// multiplayer opponent troops so enemy armies stand out cleanly without altering troop pixel art.
+        /// </summary>
+        public void HighlightActiveClashEnemies()
+        {
+            if (!EnemyHighlightEnabled) return;
+
+            int highlighted = 0;
+            try
+            {
+                var enemies = Wave.Enemies;
+                if (enemies != null)
+                {
+                    for (int i = 0; i < enemies.Count; i++)
+                    {
+                        var troop = enemies[i]?.TryCast<Troop>();
+                        if (troop != null && troop.IsMultiplayerEnemy)
+                        {
+                            if (ApplyEnemyHighlightToTroop(troop))
+                                highlighted++;
+                        }
+                    }
+                }
+
+                var enemyAreas = KingdomAreaManager.multiplayerEnemyAreas;
+                if (enemyAreas != null)
+                {
+                    for (int i = 0; i < enemyAreas.Length; i++)
+                    {
+                        var area = enemyAreas[i];
+                        if (area == null || !area.HasPlaced || area.InPlot == null) continue;
+                        for (int j = 0; j < area.InPlot.Count; j++)
+                        {
+                            var troop = area.InPlot[j]?.TryCast<Troop>();
+                            if (troop != null && troop.IsMultiplayerEnemy)
+                            {
+                                if (ApplyEnemyHighlightToTroop(troop))
+                                    highlighted++;
+                            }
+                        }
+                    }
+                }
+
+                if (highlighted > 0)
+                {
+                    Plugin.Log?.LogInfo($"[PvPMatch] Attached crimson foot ring to {highlighted} opponent troop(s).");
+                }
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log?.LogWarning($"[PvPMatch] HighlightActiveClashEnemies warning: {ex.Message}");
+            }
+        }
+
+        public bool ApplyEnemyHighlightToTroop(Troop troop)
+        {
+            if (!EnemyHighlightEnabled || troop == null || !troop.IsMultiplayerEnemy)
+                return false;
+
+            try
+            {
+                Transform parent = troop.transform;
+                if (parent == null) return false;
+
+                // Already attached?
+                if (parent.Find(FootRingChildName) != null)
+                    return false;
+
+                EnsureFootRingSprite();
+                if (_enemyFootRingSprite == null) return false;
+
+                // Determine troop's sorting layer/order and local footprint from its primary SpriteRenderer
+                SpriteRenderer baseSr = null;
+                try
+                {
+                    if (troop.m_Renderers != null && troop.m_Renderers.Count > 0)
+                    {
+                        for (int i = 0; i < troop.m_Renderers.Count; i++)
+                        {
+                            if (troop.m_Renderers[i] != null && troop.m_Renderers[i].sprite != null)
+                            {
+                                baseSr = troop.m_Renderers[i];
+                                break;
+                            }
+                        }
+                    }
+                    if (baseSr == null)
+                        baseSr = troop.GetComponentInChildren<SpriteRenderer>(true);
+                }
+                catch { }
+
+                float ringWidth = 0.72f;
+                float footY = -0.04f;
+                int sortingLayerId = 0;
+                int sortingOrder = -1;
+
+                if (baseSr != null)
+                {
+                    sortingLayerId = baseSr.sortingLayerID;
+                    sortingOrder = baseSr.sortingOrder - 1;
+                    if (baseSr.sprite != null)
+                    {
+                        var b = baseSr.sprite.bounds;
+                        // Match troop width proportionally so small troops (Elves) get tight rings and large units (Boars) scale nicely
+                        ringWidth = Mathf.Clamp(b.size.x * 1.10f, 0.48f, 1.85f);
+                        footY = b.min.y + 0.03f;
+                    }
+                }
+
+                var ringGo = new GameObject(FootRingChildName);
+                ringGo.transform.SetParent(parent, false);
+                ringGo.transform.localPosition = new Vector3(0f, footY, 0f);
+                ringGo.transform.localRotation = Quaternion.identity;
+                // Sprite is 32x16 at 32 PPU -> natural size (1.0 x 0.5) world units
+                ringGo.transform.localScale = new Vector3(ringWidth, ringWidth, 1f);
+
+                var sr = ringGo.AddComponent<SpriteRenderer>();
+                sr.sprite = _enemyFootRingSprite;
+                sr.color = Color.white;
+                sr.sortingLayerID = sortingLayerId;
+                sr.sortingOrder = sortingOrder;
+
+                if (!_loggedRingSampleOnce)
+                {
+                    _loggedRingSampleOnce = true;
+                    Plugin.Log?.LogInfo(
+                        $"[PvPMatch] Sample Enemy Foot Ring: troop={troop.name}, width={ringWidth:0.00}, footY={footY:0.00}, " +
+                        $"sortingLayer={sortingLayerId}, sortingOrder={sortingOrder}.");
+                }
+
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private void EnsureFootRingSprite()
+        {
+            if (_enemyFootRingSprite != null) return;
+
+            // 32x16 crisp pixel-art hollow isometric oval ring (transparent center so it never looks like a spell puddle!)
+            const int w = 32;
+            const int h = 16;
+            var tex = new Texture2D(w, h, TextureFormat.RGBA32, false)
+            {
+                filterMode = FilterMode.Point,
+                wrapMode = TextureWrapMode.Clamp,
+                hideFlags = HideFlags.DontUnloadUnusedAsset
+            };
+
+            Color clear = new(0f, 0f, 0f, 0f);
+            Color outerShadow = new(0.22f, 0.02f, 0.03f, 0.55f);
+            Color crimsonCore = new(1.00f, 0.24f, 0.28f, 0.86f);
+            Color innerWhisper = new(1.00f, 0.22f, 0.26f, 0.14f);
+
+            float cx = (w - 1) * 0.5f;
+            float cy = (h - 1) * 0.5f;
+            float rx = w * 0.44f;
+            float ry = h * 0.40f;
+
+            for (int y = 0; y < h; y++)
+            {
+                for (int x = 0; x < w; x++)
+                {
+                    float dx = (x - cx) / rx;
+                    float dy = (y - cy) / ry;
+                    float dist = Mathf.Sqrt(dx * dx + dy * dy);
+
+                    if (dist >= 0.80f && dist <= 0.98f)
+                        tex.SetPixel(x, y, crimsonCore);
+                    else if (dist > 0.98f && dist <= 1.12f)
+                        tex.SetPixel(x, y, outerShadow);
+                    else if (dist >= 0.62f && dist < 0.80f)
+                        tex.SetPixel(x, y, innerWhisper);
+                    else
+                        tex.SetPixel(x, y, clear);
+                }
+            }
+
+            tex.Apply(false, false);
+
+            _enemyFootRingSprite = Sprite.Create(
+                tex,
+                new Rect(0f, 0f, w, h),
+                new Vector2(0.5f, 0.5f),
+                32f);
+            _enemyFootRingSprite.hideFlags = HideFlags.DontUnloadUnusedAsset;
         }
     }
 }
