@@ -95,12 +95,14 @@ namespace _9_Kings_Mod.Gameplay
         public PvPMatchRules Rules { get; } = new PvPMatchRules();
         public bool IsPvPModeArmed { get; private set; }
 
-        /// <summary>Local QoL preference: drop speed to 1x when a PvP Clash launches and restore saved PvE speed afterward.</summary>
-        public bool AutoSlowClashTo1x
+        /// <summary>Local QoL preference: automatic speed during PvP Clashes (1x / 2x / OFF).</summary>
+        public ClashAutoSpeedMode ClashAutoSpeedMode
         {
-            get => _controlOverrides.AutoSlowClashTo1x;
-            set => _controlOverrides.AutoSlowClashTo1x = value;
+            get => _controlOverrides.AutoSpeedMode;
+            set => _controlOverrides.AutoSpeedMode = value;
         }
+        public string ClashAutoSpeedLabel => _controlOverrides.AutoSpeedDisplayLabel;
+        public void CycleClashAutoSpeedMode() => _controlOverrides.CycleAutoSpeedMode();
 
         public bool IsMatchActive { get; private set; }
         public PvPTurnPhase TurnPhase { get; private set; } = PvPTurnPhase.Idle;
