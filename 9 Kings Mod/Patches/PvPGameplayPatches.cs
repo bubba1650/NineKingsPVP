@@ -289,6 +289,36 @@ namespace _9_Kings_Mod.Patches
         }
 
         /// <summary>
+        /// Applies Clash Auto-1x speed right AFTER ChangeSpeedView.Show / ApplyInitialState finishes
+        /// (so 9 Kings' m_PreferredFastingForward never overrides our 1x drop back to 3x!).
+        /// </summary>
+        [HarmonyPatch(typeof(Core.GameplayUI_ChangeSpeedView), nameof(Core.GameplayUI_ChangeSpeedView.Show))]
+        private static class ClashAuto1xOnSpeedShowPatch
+        {
+            private static void Postfix(Core.GameplayUI_ChangeSpeedView __instance)
+            {
+                var ctrl = PvPMatchController.Instance;
+                if (ctrl.IsMatchActive)
+                {
+                    ctrl.OnChangeSpeedViewShown(__instance, "ChangeSpeedView.Show");
+                }
+            }
+        }
+
+        [HarmonyPatch(typeof(Core.GameplayUI_ChangeSpeedView), nameof(Core.GameplayUI_ChangeSpeedView.ApplyInitialState))]
+        private static class ClashAuto1xOnSpeedInitPatch
+        {
+            private static void Postfix(Core.GameplayUI_ChangeSpeedView __instance)
+            {
+                var ctrl = PvPMatchController.Instance;
+                if (ctrl.IsMatchActive)
+                {
+                    ctrl.OnChangeSpeedViewShown(__instance, "ChangeSpeedView.ApplyInitialState");
+                }
+            }
+        }
+
+        /// <summary>
         /// Guards StartCombat against duplicate re-entrant calls from summoned Clash units (e.g. Sporelings)
         /// and logs wave-start / combat / stalemate / castle diagnostics.
         /// </summary>
