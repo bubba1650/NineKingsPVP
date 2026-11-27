@@ -2,6 +2,11 @@
 
 All notable changes to **Nine Kings 1v1 PvP** (`NineKingsPvP`) are documented here.
 
+## [0.1.2] - Clash Auto-1x Speed QoL
+### Added
+- **Clash Auto-1x Speed (Restores Saved PvE Speed):** Automatically drops game speed to **1x** via 9 Kings' native `GameplayUI.ChangeSpeedView` when a PvP Clash launches (still allowing manual speed-up mid-Clash if desired) and snaps right back to your previous PvE speed (`2x`/`3x`/`1x`) as soon as the Clash ends.
+- **Local `F9` Toggle (`Clash Auto-1x Speed: ON/OFF`):** Independently configurable by both Host and Guest in the `F9` panel.
+
 ## [0.1.1] - Post-Playtest Bugfix & Polish
 ### Fixed
 - **Leftover PvE Enemies After PvE Defeat:** Explicitly calls 9 Kings' native `Wave.Instance.DespawnWaveEnemies()` + `Wave.ProcessDespawn()` after lost PvE Build waves (and before flipping `IsMultiplayer = true` for upcoming Clash waves), preventing surviving PvE enemies from idling on the battlefield or carrying over into a Clash.

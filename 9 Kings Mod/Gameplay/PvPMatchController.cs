@@ -75,6 +75,8 @@ namespace _9_Kings_Mod.Gameplay
 
         public PvPMatchRules Rules { get; } = new PvPMatchRules();
         public bool IsPvPModeArmed { get; private set; }
+        /// <summary>Local QoL preference: drop speed to 1x when a PvP Clash launches and restore saved PvE speed afterward.</summary>
+        public bool AutoSlowClashTo1x { get; set; } = true;
         public bool IsMatchActive { get; private set; }
         public PvPTurnPhase TurnPhase { get; private set; } = PvPTurnPhase.Idle;
         public PvPMatchOutcome MatchOutcome { get; private set; } = PvPMatchOutcome.None;
@@ -187,6 +189,9 @@ namespace _9_Kings_Mod.Gameplay
         private bool _hasEnteredGameplayScene;
         private bool _savedPrevAutoAttack;
         private bool _restorableAutoAttack;
+        private bool _hasSavedPreClashSpeed;
+        private Core.GameplayUI_ChangeSpeedView.Speed _savedPreClashSpeed;
+        private Core.GameplayUI_ChangeSpeedView.Speed _savedPreferredSpeed;
         private int _startCombatLogCountThisWave;
         private bool _startCombatFiredThisWave;
         private bool _lastStartCombatAllowed;
@@ -489,6 +494,7 @@ namespace _9_Kings_Mod.Gameplay
             _capturedPvELossForEndWave = false;
             _hasEnteredGameplayScene = false;
             _restorableAutoAttack = false;
+            _hasSavedPreClashSpeed = false;
             _startCombatLogCountThisWave = 0;
             _startCombatFiredThisWave = false;
             _lastStartCombatAllowed = false;
@@ -847,6 +853,7 @@ namespace _9_Kings_Mod.Gameplay
                 _activeRestrictedShop = false;
                 RestorePlayerBaseAutoAttackDelegate();
                 RestoreAutoAttackAfterClash();
+                RestoreSpeedAfterClash();
                 var report = _capturedClashReportForEndWave ?? BuildLocalClashReport(completedWave);
                 _capturedClashReportForEndWave = null;
                 SubmitLocalClashReport(report);
@@ -1841,6 +1848,7 @@ namespace _9_Kings_Mod.Gameplay
 
             RestorePlayerBaseAutoAttackDelegate();
             RestoreAutoAttackAfterClash();
+            RestoreSpeedAfterClash();
 
             // Clear our synthetic MultiplayerSession so 9 Kings never attempts to submit/abandon runId 999001
             try
@@ -2111,6 +2119,56 @@ namespace _9_Kings_Mod.Gameplay
                 if (Wave.PlayerBase != null)
                 {
                     Wave.PlayerBase.forceAutoAttack = _savedPrevAutoAttack;
+                }
+            }
+            catch
+            {
+                // Ignore if leaving scene
+            }
+        }
+
+        private void ApplyClashAuto1xSpeed()
+        {
+            if (!AutoSlowClashTo1x) return;
+
+            try
+            {
+                var speedView = GameplayInterface.GameplayUI.ChangeSpeedView;
+                if (speedView == null) return;
+
+                if (!_hasSavedPreClashSpeed)
+                {
+                    _savedPreClashSpeed = Core.GameplayUI_ChangeSpeedView.FastingForward;
+                    _savedPreferredSpeed = speedView.m_PreferredFastingForward;
+                    _hasSavedPreClashSpeed = true;
+                }
+
+                speedView.SetNormalSpeed();
+                // Keep the player's underlying preferred speed intact so we don't overwrite their preference
+                speedView.m_PreferredFastingForward = _savedPreferredSpeed;
+                Plugin.Log?.LogInfo(
+                    $"[PvPMatch] Clash Auto-1x: set speed to 1x (saved PvE speed={_savedPreClashSpeed}).");
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log?.LogWarning($"[PvPMatch] ApplyClashAuto1xSpeed warning: {ex.Message}");
+            }
+        }
+
+        private void RestoreSpeedAfterClash()
+        {
+            if (!_hasSavedPreClashSpeed) return;
+            _hasSavedPreClashSpeed = false;
+
+            try
+            {
+                var speedView = GameplayInterface.GameplayUI.ChangeSpeedView;
+                if (speedView != null)
+                {
+                    speedView.EnableFastingForward(_savedPreClashSpeed);
+                    speedView.m_PreferredFastingForward = _savedPreferredSpeed;
+                    Plugin.Log?.LogInfo(
+                        $"[PvPMatch] Clash ended: restored PvE speed -> {_savedPreClashSpeed}.");
                 }
             }
             catch
@@ -2814,6 +2872,7 @@ namespace _9_Kings_Mod.Gameplay
                 // Ensure opponent board stays visible & local castle singleton intact right as combat starts
                 EnsureLocalPlayerCastleInstanceIntact("LaunchClashCombat");
                 SetMultiplayerBoardVisible(true);
+                ApplyClashAuto1xSpeed();
 
                 BypassTurnGateOnce = true;
                 TurnPhase = PvPTurnPhase.ClashInBattle;

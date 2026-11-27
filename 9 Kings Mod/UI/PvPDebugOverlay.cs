@@ -486,6 +486,13 @@ namespace _9_Kings_Mod.UI
                     y += 22f;
                 }
 
+                if (DrawButton(new Rect(innerX, y, innerW, 22f),
+                    match.AutoSlowClashTo1x ? "Clash Auto-1x Speed: ON (local)" : "Clash Auto-1x Speed: OFF (local)"))
+                {
+                    match.AutoSlowClashTo1x = !match.AutoSlowClashTo1x;
+                }
+                y += 26f;
+
                 if (!match.IsMatchActive && match.IsPvPModeArmed)
                 {
                     DrawLabel(new Rect(innerX, y, innerW, 18f), "Ready! Both players: Play -> Pick King -> Start");
