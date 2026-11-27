@@ -7,50 +7,52 @@ A **BepInEx 6 (IL2CPP) + Harmony** mod for **9 Kings** that adds **1v1 Live Turn
 ---
 
 ## Features
-- **Build & Clash (Every 3 Years)** & **Every-Year Duel** modes
-- **Steam P2P Lobby (`F9`)** with Host, Invite Friend, Lobby ID Copy/Join, and Friend Lobby Scanner
-- **Host-Authoritative Synced Rules:** Game Mode, Independent vs. Shared Seed, Synced PvE Difficulty (`Peasant`–`King`, default `Knight`), and Double-Win Tie-Breaker (`Draw` vs. `Faster Wins`)
-- **5 Synced PvP Hearts** with deterministic Round Arbiter, Clash Result Toasts, Match Over & Rematch Modal (Keep Lobby), and Year 33+ Overtime Clashes
-- **Balanced PvE Penalty:** Losing a PvE battle between Clashes restricts that wave's reward shop to 1 random card with no rerolls
-- **Symmetric Clash Castle Auto-Aim:** Forced symmetric Auto-Attack, 1.5s opening-shot hold, and Smart Cluster + Lead targeting for AoE Castles
+- **Native Root Main Menu (`1v1 PvP`):** Integrates directly into 9 Kings' Root Main Menu with a **Royal Obsidian & Gold** native uGUI (`TauSans Outlined Bold`) lobby, 1-click **`Start 1v1`** into King Selection, and unobstructed in-match HUD.
+- **Steam P2P Lobby & Strict Version Verification:** Host Lobby, Invite Friend, Copy/Join by Lobby ID, Find Friends, and automatic mod GUID + version verification so mismatched clients never start a desynced match.
+- **Host-Authoritative Synced Settings:**
+  - **Clash Format:** Every 3 Years (`Build & Clash`) or Every Year (`Every-Year Duel`)
+  - **Difficulty:** Synced PvE wave difficulty (`Peasant` through `King`, default `Knight`)
+  - **Tiebreaker:** `Draw` (0 Hearts lost on double-win) or `Faster Wins`
+  - **Shop Seed:** `Random` (Independent, default) or `Shared` (with `New` reroll)
+- **Local QoL & Clash Readability:**
+  - **Clash Speed:** Local `Auto 1x` / `Auto 2x` / `Manual` toggle that syncs 9 Kings' native speed buttons and restores your PvE speed afterward
+  - **Enemy Foot Rings:** Crisp hollow pixel-art crimson foot rings under opponent troops during Clashes (leaves unit pixel art untouched, super clear in mirror matches)
+- **5 Synced PvP Hearts & Round Arbiter:** Non-blocking Clash Result Toasts, Match Over & Rematch Modal (with native Victory confetti/SFX and Clash History), forfeit handling, and Year 33+ Overtime Clashes.
+- **Balanced PvE Penalty:** Losing a PvE battle between Clashes restricts that wave's reward shop to 1 random card with no rerolls.
+- **Symmetric Clash Castle Auto-Aim:** Forced symmetric Auto-Attack, 1.5s opening-shot hold, and Smart Cluster + Lead targeting for AoE Castles.
 
 ---
 
 ## Playing a 2-Player 1v1 Match
 1. Install **BepInEx 6 (IL2CPP)** for 9 Kings on both PCs.
-2. Place the **Release** `NineKingsPvP.dll` into `BepInEx\plugins\NineKingsPvP\NineKingsPvP.dll`.
+2. Place `NineKingsPvP.dll` (same version on both PCs!) into `BepInEx\plugins\NineKingsPvP\NineKingsPvP.dll`.
 3. Launch 9 Kings via Steam.
-4. **Host:** Press **`F9`** → **`Host 1v1 Lobby`** → **`Invite Friend`** (or **`Copy ID`**).
-5. **Friend:** Accept the Steam invite (or open `F9` → **`Join Clipboard ID`** / **`Scan Friends' Lobbies`**).
-6. **Host** configures rules in `F9` (syncs automatically to Guest).
-7. **Both players:** Click normal **`Play`** (Singleplayer) → pick any King → **`Start`**.
+4. Click **`1v1 PvP`** on the Root Main Menu.
+5. **Host:** Click **`Host Lobby`** → **`Invite Friend`** (or **`Copy ID`**).
+6. **Friend:** Accept the Steam invite (or click **`1v1 PvP`** → **`Join by ID`** / **`Find Friends`**).
+7. **Host** configures **Match Settings** (syncs automatically to Guest). Both players can set their own **`Clash Speed`**.
+8. Click **`Start 1v1`** once verified → pick any King → **`Start`**.
+9. During a match, click **`F9`** on the compact top HUD bar (or press `F9`) anytime to check ping, change Clash Speed, or view `Advanced` diagnostics.
 
 ---
 
 ## Building & Version Management
 
-### Build Configurations
+### Building from Source
 By default, `GameDir` points to `%APPDATA%\Thunderstore Mod Manager\DataFolder\9Kings\profiles\Default`. Pass `-p:GameDir="C:\path\to\9Kings"` if your BepInEx 6 IL2CPP install lives elsewhere.
 
-- **Release (Friend-Ready — strips `F10` Solo Test Suite):**
-  ```powershell
-  dotnet build "9 Kings Mod\9 Kings Mod.csproj" -c Release
-  ```
-- **Debug (Dev Build — includes `F10` Solo Test Suite):**
-  ```powershell
-  dotnet build "9 Kings Mod\9 Kings Mod.csproj" -c Debug
-  ```
+```powershell
+dotnet build "9 Kings Mod\9 Kings Mod.csproj" -c Release
+```
+
 - **Package a Versioned Release ZIP:**
   ```powershell
   powershell -ExecutionPolicy Bypass -File .\scripts\release.ps1
   ```
 
-## License
-Released under the [MIT License](LICENSE). Not affiliated with or endorsed by the creators of 9 Kings.
-
 ### Branches
-- **`main`** — Public 1v1 Steam P2P release branch (`Release` builds strip the `F10` Solo Test Suite; `Debug` builds include it).
-- **`solo-test`** — Side branch kept in lockstep with `main` where the **`F10` Solo Bot Test Suite** is always enabled (even in `Release` builds) for solo testing without a second player.
+- **`main`** — Public 1v1 Steam P2P release branch only (no test harness or mock bot files).
+- **`solo-test`** — Internal development branch kept in lockstep with `main` that exclusively hosts the `F10` Solo Bot Test Suite (`Testing/`) for testing matches solo without a second player.
 - **Sync `solo-test` with `main` after any change on `main`:**
   ```powershell
   powershell -ExecutionPolicy Bypass -File .\scripts\sync-solo-branch.ps1 -Push
@@ -58,11 +60,12 @@ Released under the [MIT License](LICENSE). Not affiliated with or endorsed by th
 
 ### Switching Between Versions (Git)
 - **List tagged versions:** `git tag -l`
-- **Switch to a specific version:** `git checkout v0.1.0`
+- **Switch to a specific version:** `git checkout v0.2.0`
 - **Return to latest `main`:** `git checkout main`
-- **Start an experimental feature branch:** `git checkout -b feature/my-change`
 - **Tag a new version after bumping `PLUGIN_VERSION` in `Plugin.cs`:**
   ```powershell
   git tag -a v0.2.0 -m "Release v0.2.0"
   ```
 
+## License
+Released under the [MIT License](LICENSE). Not affiliated with or endorsed by the creators of 9 Kings.

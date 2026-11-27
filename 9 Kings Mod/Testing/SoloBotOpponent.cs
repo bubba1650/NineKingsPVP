@@ -75,7 +75,7 @@ namespace _9_Kings_Mod.Testing
                     break;
 
                 case PvPPacketType.Handshake:
-                    _transport.SendTextFromBot(PvPPacketType.Handshake, $"{MyPluginInfo.PLUGIN_VERSION}|{_config.BotName}");
+                    _transport.SendTextFromBot(PvPPacketType.Handshake, $"{MyPluginInfo.PLUGIN_GUID}|{MyPluginInfo.PLUGIN_VERSION}|{_config.BotName}");
                     if (!_config.LocalIsHost)
                     {
                         var botRules = new PvPMatchRules

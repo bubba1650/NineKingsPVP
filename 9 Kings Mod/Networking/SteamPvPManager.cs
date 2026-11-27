@@ -18,10 +18,12 @@ namespace _9_Kings_Mod.Networking
         public ulong FriendSteamId { get; init; }
         public string FriendName { get; init; } = string.Empty;
         public ulong LobbyId { get; init; }
+        public string ModVersion { get; init; } = string.Empty;
     }
 
     /// <summary>
-    /// Manages a Steam 1v1 Lobby (Host / Invite / Join Friend) and reliable P2P packet exchange.
+    /// Manages a Steam 1v1 Lobby (Host / Invite / Join Friend) and reliable P2P packet exchange,
+    /// enforcing strict Nine Kings 1v1 PvP mod GUID + version verification on join and handshake.
     /// </summary>
     public sealed class SteamPvPManager : IPvPTransport
     {
@@ -30,8 +32,10 @@ namespace _9_Kings_Mod.Networking
         private const int P2PChannel = 0;
         private const string LobbyTagKey = "ninekings_pvp";
         private const string LobbyTagValue = "1";
+        private const string LobbyModGuidKey = "mod_guid";
         private const string LobbyVersionKey = "mod_version";
         private const string LobbyHostNameKey = "host_name";
+        private const double HandshakeTimeoutSeconds = 10.0;
 
         public string TransportName => "Steam P2P";
         public PvPConnectionState State { get; private set; } = PvPConnectionState.Disconnected;
@@ -42,10 +46,14 @@ namespace _9_Kings_Mod.Networking
         public ulong OpponentSteamId { get; private set; }
         public ulong OpponentId => OpponentSteamId;
         public string OpponentName { get; private set; } = string.Empty;
+        public string OpponentVersion { get; private set; } = string.Empty;
         public bool IsHost => CurrentLobbyId != 0 && LocalSteamId != 0 && SteamNative.GetLobbyOwner(CurrentLobbyId) == LocalSteamId;
         public bool HandshakeComplete { get; private set; }
+        public bool IsVersionVerified => State == PvPConnectionState.Connected && HandshakeComplete && string.IsNullOrEmpty(LastRejectReason);
+        public string LastRejectReason { get; private set; } = string.Empty;
         public int LastPingMs { get; private set; } = -1;
 
+        public void ClearRejectReason() => LastRejectReason = string.Empty;
         public void Disconnect() => LeaveLobby();
 
         public IReadOnlyList<string> RecentLogs => _recentLogs;
@@ -65,6 +73,7 @@ namespace _9_Kings_Mod.Networking
         private uint _nextSequenceId = 1;
         private byte[] _recvBuffer = new byte[64 * 1024];
         private DateTime _lastPruneUtc = DateTime.UtcNow;
+        private DateTime _handshakeSentUtc = DateTime.MinValue;
 
         private SteamPvPManager() { }
 
@@ -118,6 +127,26 @@ namespace _9_Kings_Mod.Networking
                 _lastPruneUtc = now;
                 _reassembler.PruneStale(TimeSpan.FromSeconds(30));
             }
+
+            // Enforce handshake timeout if a peer joined without Nine Kings 1v1 PvP or failed to verify
+            if (State == PvPConnectionState.Connected &&
+                !HandshakeComplete &&
+                _handshakeSentUtc != DateTime.MinValue &&
+                (now - _handshakeSentUtc).TotalSeconds >= HandshakeTimeoutSeconds)
+            {
+                string reason = $"{OpponentName} did not verify Nine Kings 1v1 PvP v{MyPluginInfo.PLUGIN_VERSION} (mod missing or outdated).";
+                AddLog($"VERIFICATION TIMEOUT: {reason}");
+                _handshakeSentUtc = DateTime.MinValue;
+                if (IsHost)
+                {
+                    LastRejectReason = reason;
+                    HandleOpponentRemoved(OpponentSteamId);
+                }
+                else
+                {
+                    RejectAndLeaveLobby(reason);
+                }
+            }
         }
 
         // ---- Lobby Lifecycle ----
@@ -125,6 +154,8 @@ namespace _9_Kings_Mod.Networking
         public void HostLobby(bool friendsOnly = true)
         {
             if (!EnsureSteamReady()) return;
+
+            LastRejectReason = string.Empty;
 
             if (CurrentLobbyId != 0)
                 LeaveLobby();
@@ -155,6 +186,8 @@ namespace _9_Kings_Mod.Networking
                 AddLog("Cannot join invalid lobby ID 0.");
                 return;
             }
+
+            LastRejectReason = string.Empty;
 
             if (CurrentLobbyId != 0)
                 LeaveLobby();
@@ -200,11 +233,13 @@ namespace _9_Kings_Mod.Networking
 
                 if (SteamNative.GetFriendGamePlayed(friendId, out var gameInfo) && gameInfo.m_steamIDLobby != 0)
                 {
+                    string cachedVer = SteamNative.GetLobbyData(gameInfo.m_steamIDLobby, LobbyVersionKey) ?? string.Empty;
                     _friendLobbies.Add(new FriendLobbyInfo
                     {
                         FriendSteamId = friendId,
                         FriendName = SteamNative.GetFriendPersonaName(friendId),
-                        LobbyId = gameInfo.m_steamIDLobby
+                        LobbyId = gameInfo.m_steamIDLobby,
+                        ModVersion = cachedVer
                     });
                 }
             }
@@ -230,7 +265,9 @@ namespace _9_Kings_Mod.Networking
             CurrentLobbyId = 0;
             OpponentSteamId = 0;
             OpponentName = string.Empty;
+            OpponentVersion = string.Empty;
             HandshakeComplete = false;
+            _handshakeSentUtc = DateTime.MinValue;
             LastPingMs = -1;
             _reassembler.Clear();
 
@@ -284,7 +321,8 @@ namespace _9_Kings_Mod.Networking
 
         private void SendHandshake()
         {
-            string info = $"{MyPluginInfo.PLUGIN_VERSION}|{LocalName}";
+            _handshakeSentUtc = DateTime.UtcNow;
+            string info = $"{MyPluginInfo.PLUGIN_GUID}|{MyPluginInfo.PLUGIN_VERSION}|{LocalName}";
             SendText(PvPPacketType.Handshake, info);
         }
 
@@ -333,8 +371,7 @@ namespace _9_Kings_Mod.Networking
                     break;
 
                 case PvPPacketType.Handshake:
-                    HandshakeComplete = true;
-                    AddLog($"Handshake complete with {OpponentName}: {packet.GetPayloadAsUtf8()}");
+                    HandleHandshakeVerification(packet.GetPayloadAsUtf8());
                     break;
 
                 case PvPPacketType.ChatMessage:
@@ -374,12 +411,13 @@ namespace _9_Kings_Mod.Networking
 
             CurrentLobbyId = data.m_ulSteamIDLobby;
             SteamNative.SetLobbyData(CurrentLobbyId, LobbyTagKey, LobbyTagValue);
+            SteamNative.SetLobbyData(CurrentLobbyId, LobbyModGuidKey, MyPluginInfo.PLUGIN_GUID);
             SteamNative.SetLobbyData(CurrentLobbyId, LobbyVersionKey, MyPluginInfo.PLUGIN_VERSION);
             SteamNative.SetLobbyData(CurrentLobbyId, LobbyHostNameKey, LocalName);
             SteamNative.SetLobbyJoinable(CurrentLobbyId, true);
 
             SetState(PvPConnectionState.InLobbyWaitingForOpponent);
-            AddLog($"Hosted 1v1 lobby: {CurrentLobbyId} (waiting for friend)");
+            AddLog($"Hosted 1v1 lobby: {CurrentLobbyId} (v{MyPluginInfo.PLUGIN_VERSION}, waiting for friend)");
         }
 
         private void OnLobbyEntered(SteamNative.LobbyEnter_t data, bool ioFailure)
@@ -392,7 +430,12 @@ namespace _9_Kings_Mod.Networking
             }
 
             CurrentLobbyId = data.m_ulSteamIDLobby;
-            AddLog($"Joined lobby {CurrentLobbyId}.");
+            AddLog($"Joined lobby {CurrentLobbyId}. Verifying mod & version...");
+
+            // Immediate pre-check against lobby metadata (rejects mismatched versions before P2P setup)
+            if (!VerifyJoinedLobbyMetadata(CurrentLobbyId, strictMissingCheck: false))
+                return;
+
             RefreshLobbyMembers();
         }
 
@@ -429,11 +472,111 @@ namespace _9_Kings_Mod.Networking
         private void OnLobbyDataUpdate(SteamNative.LobbyDataUpdate_t data)
         {
             if (data.m_ulSteamIDLobby != CurrentLobbyId || data.m_bSuccess == 0) return;
-            string modVersion = SteamNative.GetLobbyData(CurrentLobbyId, LobbyVersionKey);
-            if (!string.IsNullOrEmpty(modVersion) && modVersion != MyPluginInfo.PLUGIN_VERSION)
+            VerifyJoinedLobbyMetadata(CurrentLobbyId, strictMissingCheck: true);
+        }
+
+        /// <summary>
+        /// Verifies that a joined Steam lobby belongs to Nine Kings 1v1 PvP (matching mod GUID)
+        /// and is running the exact same plugin version. Rejects and leaves immediately on mismatch.
+        /// </summary>
+        private bool VerifyJoinedLobbyMetadata(ulong lobbyId, bool strictMissingCheck)
+        {
+            if (lobbyId == 0 || IsHost) return true;
+
+            string tag = SteamNative.GetLobbyData(lobbyId, LobbyTagKey) ?? string.Empty;
+            string modGuid = SteamNative.GetLobbyData(lobbyId, LobbyModGuidKey) ?? string.Empty;
+            string modVersion = SteamNative.GetLobbyData(lobbyId, LobbyVersionKey) ?? string.Empty;
+
+            if (strictMissingCheck && !string.Equals(tag, LobbyTagValue, StringComparison.Ordinal))
             {
-                AddLog($"WARNING: Lobby mod_version={modVersion} differs from local {MyPluginInfo.PLUGIN_VERSION}");
+                RejectAndLeaveLobby("Incompatible lobby: host is not running Nine Kings 1v1 PvP.");
+                return false;
             }
+
+            if (!string.IsNullOrEmpty(tag) && !string.Equals(tag, LobbyTagValue, StringComparison.Ordinal))
+            {
+                RejectAndLeaveLobby("Incompatible lobby: host is not running Nine Kings 1v1 PvP.");
+                return false;
+            }
+
+            if (!string.IsNullOrEmpty(modGuid) && !string.Equals(modGuid, MyPluginInfo.PLUGIN_GUID, StringComparison.Ordinal))
+            {
+                RejectAndLeaveLobby("Incompatible lobby: different mod detected.");
+                return false;
+            }
+
+            if (!string.IsNullOrEmpty(modVersion) && !string.Equals(modVersion, MyPluginInfo.PLUGIN_VERSION, StringComparison.Ordinal))
+            {
+                RejectAndLeaveLobby($"Version mismatch! Host has v{modVersion}, you have v{MyPluginInfo.PLUGIN_VERSION}. Both players must match.");
+                return false;
+            }
+
+            return true;
+        }
+
+        private void HandleHandshakeVerification(string payload)
+        {
+            string raw = payload ?? string.Empty;
+            string[] parts = raw.Split('|');
+
+            string remoteGuid = string.Empty;
+            string remoteVersion = string.Empty;
+
+            if (parts.Length >= 3)
+            {
+                remoteGuid = parts[0].Trim();
+                remoteVersion = parts[1].Trim();
+            }
+            else if (parts.Length == 2)
+            {
+                // Legacy pre-0.2.0 format ("version|name") without mod GUID
+                remoteVersion = parts[0].Trim();
+            }
+
+            bool guidMatches = string.Equals(remoteGuid, MyPluginInfo.PLUGIN_GUID, StringComparison.Ordinal);
+            bool versionMatches = string.Equals(remoteVersion, MyPluginInfo.PLUGIN_VERSION, StringComparison.Ordinal);
+
+            if (!guidMatches || !versionMatches)
+            {
+                string reason;
+                if (!string.IsNullOrEmpty(remoteVersion) && !versionMatches)
+                {
+                    reason = $"Version mismatch! {OpponentName} has v{remoteVersion}, you have v{MyPluginInfo.PLUGIN_VERSION}. Both players must match.";
+                }
+                else if (string.IsNullOrEmpty(remoteGuid) && !string.IsNullOrEmpty(remoteVersion))
+                {
+                    reason = $"Version mismatch! {OpponentName} has older v{remoteVersion}, you have v{MyPluginInfo.PLUGIN_VERSION}.";
+                }
+                else
+                {
+                    reason = $"Incompatible mod! {OpponentName} is not running Nine Kings 1v1 PvP v{MyPluginInfo.PLUGIN_VERSION}.";
+                }
+
+                AddLog($"HANDSHAKE REJECTED: {reason} (raw='{raw}')");
+                if (IsHost)
+                {
+                    LastRejectReason = reason;
+                    HandleOpponentRemoved(OpponentSteamId);
+                }
+                else
+                {
+                    RejectAndLeaveLobby(reason);
+                }
+                return;
+            }
+
+            OpponentVersion = remoteVersion;
+            HandshakeComplete = true;
+            _handshakeSentUtc = DateTime.MinValue;
+            LastRejectReason = string.Empty;
+            AddLog($"Verified {OpponentName} on Nine Kings 1v1 PvP v{remoteVersion}!");
+        }
+
+        private void RejectAndLeaveLobby(string reason)
+        {
+            AddLog($"REJECTED: {reason}");
+            LastRejectReason = reason;
+            LeaveLobby();
         }
 
         private void OnP2PSessionRequest(SteamNative.P2PSessionRequest_t data)
@@ -494,6 +637,7 @@ namespace _9_Kings_Mod.Networking
 
             OpponentSteamId = opponentId;
             OpponentName = SteamNative.GetFriendPersonaName(opponentId);
+            OpponentVersion = string.Empty;
             HandshakeComplete = false;
             LastPingMs = -1;
 
@@ -514,7 +658,9 @@ namespace _9_Kings_Mod.Networking
 
             OpponentSteamId = 0;
             OpponentName = string.Empty;
+            OpponentVersion = string.Empty;
             HandshakeComplete = false;
+            _handshakeSentUtc = DateTime.MinValue;
             LastPingMs = -1;
             _reassembler.Clear();
 

@@ -1,9 +1,13 @@
 using Core;
+using Core.Entities;
 using Gameplay;
 using GameplayInterface;
 using HarmonyLib;
+using MainMenuUI;
 using MultiplayerSystems;
 using _9_Kings_Mod.Gameplay;
+using _9_Kings_Mod.UI;
+using UnityEngine;
 
 namespace _9_Kings_Mod.Patches
 {
@@ -336,6 +340,41 @@ namespace _9_Kings_Mod.Patches
         private static class SuppressMultiplayerLeaderboardPatch
         {
             private static bool Prefix() => !PvPMatchController.Instance.IsMatchActive;
+        }
+
+        // ---- Native Root Main Menu Integration ("1v1 PvP" Button & Screen) ----
+
+        [HarmonyPatch(typeof(MainMenuUI_Main), nameof(MainMenuUI_Main.Initialize))]
+        private static class InjectNativeMainMenuInitPatch
+        {
+            private static void Postfix(MainMenuUI_Main __instance)
+            {
+                PvPNativeMainMenu.Instance.AttachToMainMenu(__instance);
+            }
+        }
+
+        [HarmonyPatch(typeof(MainMenuUI_Main), nameof(MainMenuUI_Main.OnEnable))]
+        private static class InjectNativeMainMenuEnablePatch
+        {
+            private static void Postfix(MainMenuUI_Main __instance)
+            {
+                PvPNativeMainMenu.Instance.AttachToMainMenu(__instance);
+            }
+        }
+
+        // ---- Clash Enemy Troop Highlight (Crisp Hollow Crimson Foot Ring) ----
+
+        [HarmonyPatch(typeof(Troop), nameof(Troop.Start))]
+        private static class HighlightEnemyTroopOnStartPatch
+        {
+            private static void Postfix(Troop __instance)
+            {
+                var ctrl = PvPMatchController.Instance;
+                if (ctrl.IsClashHighlightPhase)
+                {
+                    ctrl.OnClashTroopStarted(__instance);
+                }
+            }
         }
     }
 }
