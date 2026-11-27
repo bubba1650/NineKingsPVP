@@ -3,9 +3,6 @@ using BepInEx.Logging;
 using BepInEx.Unity.IL2CPP;
 using HarmonyLib;
 using _9_Kings_Mod.UI;
-#if ENABLE_SOLO_TEST_SUITE
-using _9_Kings_Mod.Testing;
-#endif
 
 namespace _9_Kings_Mod
 {
@@ -33,13 +30,8 @@ namespace _9_Kings_Mod
             _harmony = new Harmony(MyPluginInfo.PLUGIN_GUID);
             _harmony.PatchAll();
 
-            // Register and attach our persistent IL2CPP MonoBehaviour for Steam P2P polling & F9 debug UI.
+            // Register and attach our persistent IL2CPP MonoBehaviour for Steam P2P polling & UI.
             AddComponent<PvPDebugOverlay>();
-
-#if ENABLE_SOLO_TEST_SUITE
-            // Isolated solo test suite (F10). Delete Testing/ + define constant to remove completely.
-            SoloTestBootstrap.Attach(this);
-#endif
 
             Log.LogInfo("Harmony patches and PvPDebugOverlay initialized successfully.");
         }
