@@ -47,7 +47,7 @@ namespace _9_Kings_Mod.Patches
                     }
 
                     __instance.m_StartingGame = true;
-                    ctrl.PrepareSyntheticMultiplayerSession(kingName);
+                    ctrl.PrepareSyntheticMultiplayerSession(kingName, disabledKings);
 
                     var difficulty = ctrl.ResolveSyncedDifficulty();
                     string sceneName = !string.IsNullOrEmpty(forceScene) ? forceScene : "Gameplay";

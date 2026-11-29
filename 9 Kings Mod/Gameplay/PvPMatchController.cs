@@ -90,6 +90,7 @@ namespace _9_Kings_Mod.Gameplay
         private readonly ClashCastleAutoAim _castleAutoAim = new();
         private readonly ClashCombatGuards _combatGuards = new();
         private readonly PvEShopPenaltyController _shopPenalty = new();
+        private readonly PvPKingPoolManager _kingPool = new();
         private readonly ClashControlOverrides _controlOverrides = new();
         private readonly ClashBoardManager _boardManager;
 
@@ -453,7 +454,9 @@ namespace _9_Kings_Mod.Gameplay
             return true;
         }
 
-        public void PrepareSyntheticMultiplayerSession(string localPlayerKingName)
+        public void PrepareSyntheticMultiplayerSession(
+            string localPlayerKingName,
+            Il2CppSystem.Collections.Generic.List<string> disabledKings = null)
         {
             IsMatchActive = true;
             MatchOutcome = PvPMatchOutcome.None;
@@ -490,6 +493,7 @@ namespace _9_Kings_Mod.Gameplay
 
             _boardManager.Reset();
             _shopPenalty.Reset();
+            _kingPool.BeginMatch(localPlayerKingName, disabledKings);
             _controlOverrides.ResetState();
             _combatGuards.ResetAll();
             _castleAutoAim.Reset();
@@ -583,6 +587,7 @@ namespace _9_Kings_Mod.Gameplay
                 Wave.Data.InvalidateMultiplayerRun = true;
                 Wave.Data.DisableWin33 = true;
                 Wave.Data.PlayerMaxLives = Rules.StartingHearts;
+                _kingPool.EnsureSoloEnemyKingProgression("StartNewGame", refreshWaveSchedule: false);
                 Plugin.Log?.LogInfo(
                     $"[PvPMatch] StartNewGame complete: IsMultiplayer={Wave.Data.IsMultiplayer}, " +
                     $"Seed={Wave.Data.Seed}, Wave={Wave.Data.Wave}, MaxLives={Wave.Data.PlayerMaxLives}, DisableWin33=True");
@@ -612,6 +617,7 @@ namespace _9_Kings_Mod.Gameplay
 
             bool wave1IsClash = Rules.IsClashWave(1);
             _boardManager.ConfigureWaveMode(wave1IsClash, Rules.ForceAutoAttackOnClash, _syntheticOpponentSnapshots);
+            _kingPool.EnsureSoloEnemyKingProgression("GameplayStart", refreshWaveSchedule: true);
             TurnPhase = PvPTurnPhase.PvEBuilding;
             CurrentWaveNumber = 1;
 
@@ -778,6 +784,8 @@ namespace _9_Kings_Mod.Gameplay
                         $"[PvPMatch] Clash Year {CurrentWaveNumber} ending -> switched IsMultiplayer=false before EndWave() " +
                         $"for clean wave advance & Shop/Build return.");
                 }
+
+                _kingPool.ArmClashSpoilsShopIfApplicable(Rules.Mode, CurrentWaveNumber, _activeClashSnapshot);
             }
             else if (TurnPhase == PvPTurnPhase.PvEInBattle)
             {
@@ -895,12 +903,14 @@ namespace _9_Kings_Mod.Gameplay
             if (!IsMatchActive) return;
             FlushDeferredMultiplayerBoardCleanup();
             _shopPenalty.ClearWaveRestriction();
+            _kingPool.ClearClashSpoilsState();
         }
 
         public void OnBeforeStartWave()
         {
             if (!IsMatchActive) return;
             _shopPenalty.ClearWaveRestriction();
+            _kingPool.ClearClashSpoilsState();
             _controlOverrides.ResetForNewWave();
             _combatGuards.ResetForNewWave();
             _castleAutoAim.EnsureLocalPlayerCastleInstanceIntact("BeforeStartWave");
@@ -908,10 +918,27 @@ namespace _9_Kings_Mod.Gameplay
 
         // ---- Subsystem Facades for Harmony Patches ----
 
-        public void OnShopCreateStoreCards(GameplayUI_ShopView shop) => _shopPenalty.OnShopCreateStoreCards(IsMatchActive, shop);
-        public void OnShopShown(GameplayUI_ShopView shop) => _shopPenalty.OnShopShown(IsMatchActive, shop);
+        public void OnBeforeShopCreateStoreCards(GameplayUI_ShopView shop) => _kingPool.OnBeforeShopCreateStoreCards(IsMatchActive, shop);
+
+        public void OnShopCreateStoreCards(GameplayUI_ShopView shop)
+        {
+            _kingPool.OnAfterShopCreateStoreCards(IsMatchActive, shop);
+            _shopPenalty.OnShopCreateStoreCards(IsMatchActive, shop);
+        }
+
+        public void OnShopShown(GameplayUI_ShopView shop)
+        {
+            _kingPool.OnShopShown(IsMatchActive, shop);
+            _shopPenalty.OnShopShown(IsMatchActive, shop);
+        }
+
         public bool ShouldBlockShopReroll(GameplayUI_ShopView shop) => _shopPenalty.ShouldBlockShopReroll(IsMatchActive, shop);
-        public void OnShopHidden(GameplayUI_ShopView shop) => _shopPenalty.OnShopHidden(shop);
+
+        public void OnShopHidden(GameplayUI_ShopView shop)
+        {
+            _kingPool.OnShopHidden(shop);
+            _shopPenalty.OnShopHidden(shop);
+        }
 
         public void OnChangeSpeedViewShown(GameplayUI_ChangeSpeedView speedView, string source) =>
             _controlOverrides.OnChangeSpeedViewShown(IsMatchActive, TurnPhase, speedView, source);
@@ -1113,6 +1140,7 @@ namespace _9_Kings_Mod.Gameplay
 
             _boardManager.Reset();
             _shopPenalty.Reset();
+            _kingPool.Reset();
             _controlOverrides.ResetState();
             _combatGuards.ResetAll();
             _castleAutoAim.Reset();
@@ -1605,6 +1633,8 @@ namespace _9_Kings_Mod.Gameplay
                 return;
             }
 
+            _kingPool.RecordOpponentKing(kingName);
+
             int kingId = ResolveKingIdForName(kingName);
             if (kingId >= 0)
             {
@@ -1714,6 +1744,7 @@ namespace _9_Kings_Mod.Gameplay
                 string snapKing = snapshot.Kings?.PlayerKing;
                 if (!string.IsNullOrEmpty(snapKing))
                 {
+                    _kingPool.RecordOpponentKing(snapKing);
                     int kingId = ResolveKingIdForName(snapKing);
                     if (kingId >= 0)
                         _syntheticOpponentRun.kingId = kingId;
