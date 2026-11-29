@@ -1,4 +1,3 @@
-using AfterGameInterface;
 using Core;
 using Core.Entities;
 using Gameplay;
@@ -256,7 +255,7 @@ namespace _9_Kings_Mod.Patches
             }
         }
 
-        // ---- Clean 1v1 Quick Restart & Post-Run Restart Interception (Never Skip Reset or Hit Official Hub) ----
+        // ---- Clean 1v1 Pause Menu Quick Restart Interception (Never Skip Reset or Hit Official Hub) ----
 
         [HarmonyPatch(typeof(GameplayUI_PauseMenu_QuickRestart_AreYouSure), nameof(GameplayUI_PauseMenu_QuickRestart_AreYouSure.YesBtn_Click))]
         private static class CleanQuickRestartOnPauseMenuPatch
@@ -268,48 +267,6 @@ namespace _9_Kings_Mod.Patches
                     return true;
 
                 ctrl.HandleQuickRestartRequested("PauseMenu_QuickRestart_AreYouSure.YesBtn_Click");
-                return false;
-            }
-        }
-
-        [HarmonyPatch(typeof(GameplayUI_EndUI), nameof(GameplayUI_EndUI.NewRunBtn_Click))]
-        private static class CleanNewRunOnEndUIPatch
-        {
-            private static bool Prefix()
-            {
-                var ctrl = PvPMatchController.Instance;
-                if (!ctrl.IsMatchActive && !ctrl.ShouldInterceptNewGame())
-                    return true;
-
-                ctrl.HandleQuickRestartRequested("GameplayUI_EndUI.NewRunBtn_Click");
-                return false;
-            }
-        }
-
-        [HarmonyPatch(typeof(AfterGameUI), nameof(AfterGameUI.QuickRestartBtn_Click))]
-        private static class CleanQuickRestartOnAfterGamePatch
-        {
-            private static bool Prefix()
-            {
-                var ctrl = PvPMatchController.Instance;
-                if (!ctrl.IsMatchActive && !ctrl.ShouldInterceptNewGame())
-                    return true;
-
-                ctrl.HandleQuickRestartRequested("AfterGameUI.QuickRestartBtn_Click");
-                return false;
-            }
-        }
-
-        [HarmonyPatch(typeof(NextUpButtonsUI_Main), nameof(NextUpButtonsUI_Main.QuickRestartBtn_Click))]
-        private static class CleanQuickRestartOnNextUpPatch
-        {
-            private static bool Prefix()
-            {
-                var ctrl = PvPMatchController.Instance;
-                if (!ctrl.IsMatchActive && !ctrl.ShouldInterceptNewGame())
-                    return true;
-
-                ctrl.HandleQuickRestartRequested("NextUpButtonsUI_Main.QuickRestartBtn_Click");
                 return false;
             }
         }
