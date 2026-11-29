@@ -2,6 +2,12 @@
 
 All notable changes to **Nine Kings 1v1 PvP** (`NineKingsPvP`) are documented here.
 
+## [0.2.1] - Rematch & Restart Year 1 Soft-Lock Hotfix
+### Fixed
+- **Year 1 Soft-Lock on Rematch / Restart:** Sanitizes 9 Kings' static `Wave` and `GameplayUI` modal/progression flags (`Wave._goToNextWaveBlocks`, `Wave._pendingPlacedCardResolution`, `GameplayUI.ShowingUI`, `ShowingEndUIEvents`, `m_NextUIs`, and view `OnScreen` flags) on match end, before `StartNewGame`, and on Year 1 entry — fixing the bug where restarting or rematching after a run got stuck on Year 1 until restarting the game.
+- **Pause Menu Quick Restart in 1v1:** Intercepts `PauseMenu → Quit → Quick Restart` during an active 1v1 match and routes cleanly through match forfeit/cleanup into King Selection instead of launching a broken half-reset run or attempting to enter the official Multiplayer Hub.
+- **Post-Match UI & Rematch Buffer Hygiene:** Suppresses post-wave `GameplayUI.CallEndWaveUIs()` once Match Over is active, detects non-Gameplay scene exits safely, and uses `KingSelected`-delimited pre-match buffering so late packets from a finished match never contaminate Run #2 while fast-rematching friends stay cleanly in sync.
+
 ## [0.2.0] - Public Beta: Native Royal UI, Enemy Highlighting & Version Verification
 ### Added
 - **Native Root Main Menu Integration (`1v1 PvP`):** Adds a native `1v1 PvP` menu button directly onto 9 Kings' Root Main Menu (right below `Play`), opening a clean **Royal Obsidian & Gold** uGUI lobby & match setup screen using 9 Kings' native `TauSans Outlined Bold` font, pixel-art 9-slice frames, and native menu SFX — with 1-click **`Start 1v1`** directly into King Selection.
