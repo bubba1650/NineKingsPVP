@@ -1,3 +1,4 @@
+using AfterGameInterface;
 using Core;
 using Core.Entities;
 using Gameplay;
@@ -23,6 +24,17 @@ namespace _9_Kings_Mod.Patches
         [HarmonyPatch(typeof(GameplayUI), nameof(GameplayUI.CallEndWaveUIs))]
         private static class FlushBoardCleanupOnEndWaveUIsPatch
         {
+            private static bool Prefix()
+            {
+                var ctrl = PvPMatchController.Instance;
+                if (ctrl.IsMatchActive && ctrl.TurnPhase == PvPTurnPhase.MatchOver)
+                {
+                    Plugin.Log?.LogInfo("[PvPPatches] Suppressed GameplayUI.CallEndWaveUIs() because 1v1 Match Over is active.");
+                    return false;
+                }
+                return true;
+            }
+
             private static void Postfix()
             {
                 var ctrl = PvPMatchController.Instance;
@@ -241,6 +253,64 @@ namespace _9_Kings_Mod.Patches
             private static void Prefix()
             {
                 PvPMatchController.Instance.PrepareForEarlyExitToMenu("PauseMenu_Quit.SaveAndQuitBtn_Click");
+            }
+        }
+
+        // ---- Clean 1v1 Quick Restart & Post-Run Restart Interception (Never Skip Reset or Hit Official Hub) ----
+
+        [HarmonyPatch(typeof(GameplayUI_PauseMenu_QuickRestart_AreYouSure), nameof(GameplayUI_PauseMenu_QuickRestart_AreYouSure.YesBtn_Click))]
+        private static class CleanQuickRestartOnPauseMenuPatch
+        {
+            private static bool Prefix()
+            {
+                var ctrl = PvPMatchController.Instance;
+                if (!ctrl.IsMatchActive)
+                    return true;
+
+                ctrl.HandleQuickRestartRequested("PauseMenu_QuickRestart_AreYouSure.YesBtn_Click");
+                return false;
+            }
+        }
+
+        [HarmonyPatch(typeof(GameplayUI_EndUI), nameof(GameplayUI_EndUI.NewRunBtn_Click))]
+        private static class CleanNewRunOnEndUIPatch
+        {
+            private static bool Prefix()
+            {
+                var ctrl = PvPMatchController.Instance;
+                if (!ctrl.IsMatchActive && !ctrl.ShouldInterceptNewGame())
+                    return true;
+
+                ctrl.HandleQuickRestartRequested("GameplayUI_EndUI.NewRunBtn_Click");
+                return false;
+            }
+        }
+
+        [HarmonyPatch(typeof(AfterGameUI), nameof(AfterGameUI.QuickRestartBtn_Click))]
+        private static class CleanQuickRestartOnAfterGamePatch
+        {
+            private static bool Prefix()
+            {
+                var ctrl = PvPMatchController.Instance;
+                if (!ctrl.IsMatchActive && !ctrl.ShouldInterceptNewGame())
+                    return true;
+
+                ctrl.HandleQuickRestartRequested("AfterGameUI.QuickRestartBtn_Click");
+                return false;
+            }
+        }
+
+        [HarmonyPatch(typeof(NextUpButtonsUI_Main), nameof(NextUpButtonsUI_Main.QuickRestartBtn_Click))]
+        private static class CleanQuickRestartOnNextUpPatch
+        {
+            private static bool Prefix()
+            {
+                var ctrl = PvPMatchController.Instance;
+                if (!ctrl.IsMatchActive && !ctrl.ShouldInterceptNewGame())
+                    return true;
+
+                ctrl.HandleQuickRestartRequested("NextUpButtonsUI_Main.QuickRestartBtn_Click");
+                return false;
             }
         }
 
