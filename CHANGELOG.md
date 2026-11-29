@@ -2,6 +2,13 @@
 
 All notable changes to **Nine Kings 1v1 PvP** (`NineKingsPvP`) are documented here.
 
+## [0.2.2] - Enemy King Variety (2 -> 3 Kings) & Friend's King Clash Spoils
+### Added
+- **Friend's King Clash Spoils (`CLASH SPOILS`):** After fighting your friend in a PvP Clash (every Clash in Build & Clash, and every 3rd Clash in Every-Year Duel), the post-Clash reward shop now rolls cards directly from **your friend's King** (including Rerolls, while leaving Treasure Chests and Rainbow shops untouched).
+
+### Fixed
+- **Authentic Solo Enemy King Pool (2 -> 3 Kings + Full Diplomacy):** Restores Solo 9 Kings' full Enemy King progression at match start (`PvPKingPoolManager`) — removes any accidental local-King entry from `EnemyKings`, guarantees **2 distinct starting AI Enemy Kings** + all **6 remaining Friendly Kings** enabled for Diplomacy (respecting Banisher / disabled kings), refreshes the Match Timeline icons immediately, and lets War/Peace Diplomacy cleanly expand your enemy pool to **3 Enemy Kings**.
+
 ## [0.2.1] - Rematch & Restart Year 1 Soft-Lock Hotfix
 ### Fixed
 - **Year 1 Soft-Lock on Rematch / Restart:** Sanitizes 9 Kings' static `Wave` and `GameplayUI` modal/progression flags (`Wave._goToNextWaveBlocks`, `Wave._pendingPlacedCardResolution`, `GameplayUI.ShowingUI`, `ShowingEndUIEvents`, `m_NextUIs`, and view `OnScreen` flags) on match end, before `StartNewGame`, and on Year 1 entry — fixing the bug where restarting or rematching after a run got stuck on Year 1 until restarting the game.
