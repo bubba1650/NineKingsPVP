@@ -1,6 +1,6 @@
 {
   "name": "NineKingsPvP",
-  "version_number": "0.2.1",
+  "version_number": "0.2.2",
   "website_url": "https://github.com/bubba1650/NineKingsPVP",
   "description": "1v1 Synchronous PvP over Steam P2P for 9 Kings! Native Root Menu lobby, simultaneous build & live clashes, 5 synced Hearts, crimson enemy foot rings, Clash auto-speed, version checks, and official server isolation shield.",
   "dependencies": [
