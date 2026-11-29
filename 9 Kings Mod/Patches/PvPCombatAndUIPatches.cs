@@ -62,6 +62,15 @@ namespace _9_Kings_Mod.Patches
         [HarmonyPatch(typeof(GameplayUI_ShopView), nameof(GameplayUI_ShopView.CreateStoreCards))]
         private static class RestrictShopCardsOnPvELossPatch
         {
+            private static void Prefix(GameplayUI_ShopView __instance)
+            {
+                var ctrl = PvPMatchController.Instance;
+                if (ctrl.IsMatchActive)
+                {
+                    ctrl.OnBeforeShopCreateStoreCards(__instance);
+                }
+            }
+
             private static void Postfix(GameplayUI_ShopView __instance)
             {
                 var ctrl = PvPMatchController.Instance;
