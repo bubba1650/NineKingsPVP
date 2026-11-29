@@ -6,6 +6,7 @@ using Core.Kingdoms;
 using Gameplay;
 using GameplayInterface;
 using Il2CppInterop.Runtime.InteropTypes.Arrays;
+using KingSelectionUI;
 using MultiplayerSystems;
 using StalemateSystem;
 using _9_Kings_Mod.Networking;
@@ -253,10 +254,28 @@ namespace _9_Kings_Mod.Gameplay
                     _hasEnteredGameplayScene = true;
                     _castleAutoAim.EnsureLocalPlayerCastleInstanceIntact("Update");
                 }
-                else if (_hasEnteredGameplayScene && Wave.Data == null)
+                else if (_hasEnteredGameplayScene)
                 {
-                    EndMatch("Returned to menu.");
-                    return;
+                    bool leftGameplayScene = Wave.Data == null;
+                    if (!leftGameplayScene)
+                    {
+                        try
+                        {
+                            string activeScene = UnityEngine.SceneManagement.SceneManager.GetActiveScene().name;
+                            if (!string.IsNullOrEmpty(activeScene) &&
+                                !string.Equals(activeScene, "Gameplay", StringComparison.OrdinalIgnoreCase))
+                            {
+                                leftGameplayScene = true;
+                            }
+                        }
+                        catch { }
+                    }
+
+                    if (leftGameplayScene)
+                    {
+                        EndMatch("Returned to menu.");
+                        return;
+                    }
                 }
             }
 
@@ -466,12 +485,15 @@ namespace _9_Kings_Mod.Gameplay
             _hasEnteredGameplayScene = false;
             _loggedExceptionTraces.Clear();
             SuppressPvELifeChange = false;
+            BypassTurnGateOnce = false;
+            _resumeViaStartBattleButton = false;
 
             _boardManager.Reset();
             _shopPenalty.Reset();
             _controlOverrides.ResetState();
             _combatGuards.ResetAll();
             _castleAutoAim.Reset();
+            SanitizeNativeGameplayStaticState("PrepareSyntheticMultiplayerSession");
 
             int resolvedKingId = ResolveKingIdForName(localPlayerKingName);
             string opponentDisplayName = !string.IsNullOrEmpty(_boundTransport?.OpponentName)
@@ -571,10 +593,22 @@ namespace _9_Kings_Mod.Gameplay
         {
             if (!IsMatchActive) return;
 
+            SanitizeNativeGameplayStaticState("OnGameplaySceneStarted");
             _castleAutoAim.CacheLocalPlayerCastleIfValid();
             if (Wave.Data != null)
                 Wave.Data.DisableWin33 = true;
             SyncLocalPlayerLifeUI();
+
+            try
+            {
+                var hand = GameplayUI.HandCards;
+                if (hand != null)
+                {
+                    hand.ForceHidden = false;
+                    hand.EnableRaycast(true);
+                }
+            }
+            catch { }
 
             bool wave1IsClash = Rules.IsClashWave(1);
             _boardManager.ConfigureWaveMode(wave1IsClash, Rules.ForceAutoAttackOnClash, _syntheticOpponentSnapshots);
@@ -610,9 +644,20 @@ namespace _9_Kings_Mod.Gameplay
 
             UpdateStatusBanner();
 
-            Plugin.Log?.LogInfo(
-                $"[PvPMatch] Gameplay scene ready. Wave 1 mode={(wave1IsClash ? "CLASH" : "PvE Build")}, " +
-                $"NextClash=Year {Rules.GetNextClashWave(1)}.");
+            try
+            {
+                Plugin.Log?.LogInfo(
+                    $"[PvPMatch] Gameplay scene ready. Wave 1 mode={(wave1IsClash ? "CLASH" : "PvE Build")}, " +
+                    $"NextClash=Year {Rules.GetNextClashWave(1)}, WaveData.Wave={Wave.Data?.Wave ?? -1}, " +
+                    $"GoToNextBlocks={Wave._goToNextWaveBlocks}, AllowNext={Wave.AllowGoToNextWave}, " +
+                    $"ShowingUI={GameplayUI.ShowingUI}, AnyUI={GameplayUI.AnyUIActive()}, Enemies={Wave.Enemies?.Count ?? -1}.");
+            }
+            catch
+            {
+                Plugin.Log?.LogInfo(
+                    $"[PvPMatch] Gameplay scene ready. Wave 1 mode={(wave1IsClash ? "CLASH" : "PvE Build")}, " +
+                    $"NextClash=Year {Rules.GetNextClashWave(1)}.");
+            }
         }
 
         public bool TryHandleBuildToBattleTransition(bool fromStartBattleButton)
@@ -931,11 +976,35 @@ namespace _9_Kings_Mod.Gameplay
             }
             catch { }
 
-            EndMatch($"Exited early ({source})");
+            EndMatch($"Exited early ({source})", preserveNewRunBuffers: false);
+        }
+
+        public void HandleQuickRestartRequested(string source)
+        {
+            Plugin.Log?.LogInfo($"[PvPMatch] Quick Restart intercepted via {source} -> routing to clean 1v1 King Selection.");
+
+            if (IsMatchActive && TurnPhase == PvPTurnPhase.MatchOver)
+            {
+                RequestRematchAndGoToKingSelection();
+                return;
+            }
+
+            if (IsMatchActive)
+            {
+                PrepareForEarlyExitToMenu(source);
+            }
+            else
+            {
+                SanitizeNativeGameplayStaticState(source);
+            }
+
+            IsPvPModeArmed = true;
+            LoadSceneSafely("KingSelection", fallbackScene: "MainMenu");
         }
 
         public void RequestRematchAndGoToKingSelection()
         {
+            bool wasMatchOver = TurnPhase == PvPTurnPhase.MatchOver;
             LocalRequestedRematch = true;
             if (_boundTransport != null && _boundTransport.State == PvPConnectionState.Connected)
             {
@@ -955,12 +1024,13 @@ namespace _9_Kings_Mod.Gameplay
             }
             catch { }
 
-            EndMatch("Rematch requested (returning to King Selection)");
+            EndMatch("Rematch requested (returning to King Selection)", preserveNewRunBuffers: wasMatchOver);
             LoadSceneSafely("KingSelection", fallbackScene: "MainMenu");
         }
 
         public void ReturnToMainMenuFromMatchOver()
         {
+            bool wasMatchOver = TurnPhase == PvPTurnPhase.MatchOver;
             try
             {
                 if (Wave.Data != null)
@@ -968,11 +1038,11 @@ namespace _9_Kings_Mod.Gameplay
             }
             catch { }
 
-            EndMatch("Returned to Main Menu from Match Over");
+            EndMatch("Returned to Main Menu from Match Over", preserveNewRunBuffers: wasMatchOver);
             LoadSceneSafely("MainMenu", fallbackScene: null);
         }
 
-        public void EndMatch(string reason)
+        public void EndMatch(string reason, bool preserveNewRunBuffers = false)
         {
             if (!IsMatchActive) return;
             Plugin.Log?.LogInfo($"[PvPMatch] Ending 1v1 PvP match: {reason}");
@@ -1015,6 +1085,7 @@ namespace _9_Kings_Mod.Gameplay
             LocalRequestedRematch = false;
             _clashHistory.Clear();
             TurnPhase = PvPTurnPhase.Idle;
+            CurrentWaveNumber = 0;
             LocalReady = false;
             SuppressPvELifeChange = false;
             _activeClashSnapshot = null;
@@ -1033,14 +1104,86 @@ namespace _9_Kings_Mod.Gameplay
             ClashToastTone = 0;
             _clashToastExpiresUtc = DateTime.MinValue;
             BypassTurnGateOnce = false;
+            _resumeViaStartBattleButton = false;
+
+            if (!preserveNewRunBuffers)
+            {
+                ClearPreMatchBuffers();
+            }
 
             _boardManager.Reset();
             _shopPenalty.Reset();
             _controlOverrides.ResetState();
             _combatGuards.ResetAll();
             _castleAutoAim.Reset();
+            SanitizeNativeGameplayStaticState($"EndMatch({reason})");
 
             UpdateStatusBanner();
+        }
+
+        /// <summary>
+        /// Clears 9 Kings' static Wave/GameplayUI modal &amp; wave-progression flags that survive scene reloads
+        /// when exiting Gameplay while a post-wave UI (Shop, Diplomat, Policy, Merchant, Pause Menu) is open.
+        /// Without this, Run #2 loads into Year 1 with Wave._goToNextWaveBlocks &gt; 0 or GameplayUI.ShowingUI == true
+        /// and soft-locks on Year 1 until the entire game process is restarted.
+        /// </summary>
+        private static void SanitizeNativeGameplayStaticState(string context)
+        {
+            try
+            {
+                int prevBlocks = Wave._goToNextWaveBlocks;
+                bool prevPending = Wave._pendingPlacedCardResolution;
+                bool prevShowingUi = GameplayUI.ShowingUI;
+                bool prevShowingEnd = GameplayUI.ShowingEndUIEvents;
+                bool prevShopOn = GameplayUI_ShopView.OnScreen;
+                int prevQueuedUis = GameplayUI.m_NextUIs != null ? GameplayUI.m_NextUIs.Count : 0;
+
+                Wave._goToNextWaveBlocks = 0;
+                Wave._pendingPlacedCardResolution = false;
+                Wave._skipWave = false;
+                Wave._oneEnteredOnCastleArea = false;
+                Wave.m_Chaos66BossDefeatedThisWave = false;
+                Wave.CurrentMultiplayerEnemySnapshot = null;
+
+                GameplayUI.ShowingUI = false;
+                GameplayUI.ShowingSingleUI = false;
+                GameplayUI.ShowingEndUIEvents = false;
+                GameplayUI.SkipNextUI = false;
+                GameplayUI.m_ApplyConstructionPitGrant = false;
+                GameplayUI.m_NextUIs?.Clear();
+
+                GameplayUI_ShopView.OnScreen = false;
+                GameplayUI_DiplomatView.OnScreen = false;
+                GameplayUI_MerchantView.OnScreen = false;
+                GameplayUI_PolicyView.OnScreen = false;
+                GameplayUI_ProphetView.OnScreen = false;
+                GameplayUI_PauseMenu.PauseMenuOnScreen = false;
+
+                Card.Selected = null;
+                CardUI.IsDragging = false;
+                KingdomAreaManager.UsedAtLeastOneCardThisWave = false;
+                KingdomAreaManager._levelUpRequests?.Clear();
+
+                KingSelection.ForcePlayWithKing = null;
+                KingSelection.ForceOpenPerkScreen = false;
+                KingSelection.ForceDisableKings = null;
+                MultiplayerManager.m_QueuedQuickRestartKing = new Il2CppSystem.Nullable<CardOwnership>();
+                Core.Game.OverrideSpeed = new Il2CppSystem.Nullable<float>();
+                UnityEngine.Time.timeScale = 1f;
+
+                if (prevBlocks != 0 || prevPending || prevShowingUi || prevShowingEnd || prevShopOn || prevQueuedUis > 0)
+                {
+                    Plugin.Log?.LogInfo(
+                        $"[PvPMatch] Sanitized dirty native static state ({context}): " +
+                        $"goToNextWaveBlocks={prevBlocks}->0, pendingPlaced={prevPending}->false, " +
+                        $"ShowingUI={prevShowingUi}->false, ShowingEndUIEvents={prevShowingEnd}->false, " +
+                        $"ShopOnScreen={prevShopOn}->false, queuedEndUIs={prevQueuedUis}->0.");
+                }
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log?.LogWarning($"[PvPMatch] SanitizeNativeGameplayStaticState({context}) warning: {ex.Message}");
+            }
         }
 
         private static void LoadSceneSafely(string preferredScene, string fallbackScene)
@@ -1268,6 +1411,10 @@ namespace _9_Kings_Mod.Gameplay
             MatchOverReason = reason ?? string.Empty;
             _clashToastExpiresUtc = DateTime.MinValue;
 
+            // Clear any pre-match buffers now so ONLY fresh Run #2 packets arriving after Match Over
+            // (starting with the opponent's new KingSelected) can be buffered for a Rematch.
+            ClearPreMatchBuffers();
+
             Plugin.Log?.LogInfo(
                 $"[PvPMatch] === MATCH OVER: {MatchOutcome} ({MatchOverReason}) | Final: You {LocalHearts} - {OpponentHearts} Opp ===");
 
@@ -1449,6 +1596,9 @@ namespace _9_Kings_Mod.Gameplay
             {
                 if (IsPvPModeArmed)
                 {
+                    // KingSelected always marks the start of a fresh run; discard any stale earlier buffers first.
+                    _pendingPreMatchReadyWaves.Clear();
+                    _pendingPreMatchSnapshotJsons.Clear();
                     _pendingPreMatchOpponentKing = kingName;
                     Plugin.Log?.LogInfo($"[PvPMatch] Buffered pre-match opponent king -> {kingName}");
                 }
@@ -1494,10 +1644,14 @@ namespace _9_Kings_Mod.Gameplay
 
             if (!IsMatchActive || TurnPhase == PvPTurnPhase.MatchOver)
             {
-                if (IsPvPModeArmed && _pendingPreMatchReadyWaves.Count < 8)
+                if (IsPvPModeArmed && !string.IsNullOrEmpty(_pendingPreMatchOpponentKing) && _pendingPreMatchReadyWaves.Count < 8)
                 {
                     _pendingPreMatchReadyWaves.Add(readyWave);
                     Plugin.Log?.LogInfo($"[PvPMatch] Buffered pre-match Opponent Ready (Year {readyWave}).");
+                }
+                else
+                {
+                    Plugin.Log?.LogInfo($"[PvPMatch] Ignored stale ReadyState (Year {readyWave}) while no new opponent run has started.");
                 }
                 return;
             }
@@ -1525,12 +1679,16 @@ namespace _9_Kings_Mod.Gameplay
 
             if (!IsMatchActive || TurnPhase == PvPTurnPhase.MatchOver)
             {
-                if (IsPvPModeArmed)
+                if (IsPvPModeArmed && !string.IsNullOrEmpty(_pendingPreMatchOpponentKing))
                 {
                     if (_pendingPreMatchSnapshotJsons.Count >= 4)
                         _pendingPreMatchSnapshotJsons.RemoveAt(0);
                     _pendingPreMatchSnapshotJsons.Add(json);
                     Plugin.Log?.LogInfo($"[PvPMatch] Buffered validated pre-match opponent snapshot ({json.Length} chars; queued={_pendingPreMatchSnapshotJsons.Count}).");
+                }
+                else
+                {
+                    Plugin.Log?.LogInfo("[PvPMatch] Ignored stale KingdomSnapshot while no new opponent run has started.");
                 }
                 return;
             }
